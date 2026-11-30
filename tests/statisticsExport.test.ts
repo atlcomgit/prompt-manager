@@ -71,6 +71,153 @@ test('summarizePromptReport extracts only the done section without repeating its
 	assert.ok(!summary.includes('Как протестировать'));
 });
 
+/** Проверяет, что из отчёта по единому шаблону `➡ **…**` берётся только раздел «Что сделано». */
+test('summarizePromptReport extracts only the done section of the arrow report template', () => {
+	const summary = summarizePromptReport([
+		'➡ **Отчет**',
+		'',
+		'TASK-1. Добавлен общий переключатель уведомлений. Рассылка выключена.',
+		'',
+		'➡ **Проекты**',
+		'',
+		'`api`, `web`.',
+		'',
+		'➡ **Environment**',
+		'',
+		'`notifications_enabled` управляет отправкой писем. Значение по умолчанию — `false`.',
+		'',
+		'➡ **Что сделано**',
+		'',
+		'- На странице «Параметры» появился переключатель «Отправлять уведомления».',
+		'- Выкладка завершилась успешно. [Журнал выкладки](https://example.com/jobs/1)',
+		'',
+		'➡ **Как протестировать**',
+		'',
+		'1. Откройте страницу параметров.',
+		'',
+		'➡ **Далее**',
+		'',
+		'Дополнительных действий по задаче нет.',
+	].join('\n'));
+
+	assert.equal(
+		summary,
+		'На странице «Параметры» появился переключатель «Отправлять уведомления». - '
+			+ 'Выкладка завершилась успешно. Журнал выкладки',
+	);
+});
+
+/** Проверяет английский шаблон и HTML-отчёт с теми же метками разделов. */
+test('summarizePromptReport supports the English template and HTML report headings', () => {
+	const englishSummary = summarizePromptReport([
+		'➡ **Report**',
+		'Result for TASK-2.',
+		'➡ **What changed**',
+		'Added a notification switch.',
+		'➡ **How to test**',
+		'Open the settings page.',
+	].join('\n'));
+	const htmlSummary = summarizePromptReport(
+		'<p>➡ <strong>Проекты</strong></p><p>api</p>'
+			+ '<p>➡ <strong>Что сделано</strong></p><ul><li>Добавлен переключатель.</li></ul>'
+			+ '<p>➡ <strong>Как протестировать</strong></p><p>Открыть страницу.</p>',
+	);
+
+	assert.equal(englishSummary, 'Added a notification switch.');
+	assert.equal(htmlSummary, 'Добавлен переключатель.');
+});
+
+/** Проверяет границы раздела для обычных и Markdown-заголовков без метки шаблона. */
+test('summarizePromptReport stops the done section at the next report section only', () => {
+	const plainSummary = summarizePromptReport([
+		'Что сделано',
+		'Примеры страниц обновлены.',
+		'Сделано много правок в экспорте.',
+		'Далее',
+		'Дополнительных действий нет.',
+	].join('\n'));
+	const markdownSummary = summarizePromptReport([
+		'## Что сделано',
+		'### Backend',
+		'Добавлен параметр.',
+		'## Проверка',
+		'Запустить тесты.',
+	].join('\n'));
+
+	assert.equal(plainSummary, 'Примеры страниц обновлены. Сделано много правок в экспорте.');
+	assert.equal(markdownSummary, 'Backend Добавлен параметр.');
+});
+
+/** Проверяет заголовки «Что сделано» с уточнением по проектам и приоритет заголовка шаблона. */
+test('summarizePromptReport keeps clarified done headings and prefers the template done section', () => {
+	const projectSummary = summarizePromptReport([
+		'Отчет по TASK-4.',
+		'Что сделано в api:',
+		'- Добавлен параметр.',
+		'Что сделано в web:',
+		'- Добавлен переключатель.',
+		'Как протестировать в web:',
+		'Открыть страницу.',
+	].join('\n'));
+	const templateSummary = summarizePromptReport([
+		'➡ **Отчет**',
+		'Сделано в рамках релиза:',
+		'Выкладка на тестовый стенд.',
+		'➡ **Что сделано**',
+		'Проверен ответ сервиса.',
+		'Сделано 20.11:',
+		'- Добавлен расчёт комиссии.',
+		'➡ **Далее**',
+		'Действий нет.',
+	].join('\n'));
+
+	assert.equal(projectSummary, 'в api: - Добавлен параметр. Что сделано в web: - Добавлен переключатель.');
+	assert.equal(templateSummary, 'Проверен ответ сервиса. Сделано 20.11: - Добавлен расчёт комиссии.');
+});
+
+/** Проверяет, что пустой раздел и шаблонный отчёт без раздела не подменяются остальными разделами. */
+test('summarizePromptReport returns an empty summary for an empty done section', () => {
+	const emptySectionSummary = summarizePromptReport([
+		'➡ **Отчет**',
+		'Результат работы по задаче TASK-3.',
+		'➡ **Что сделано**',
+		'➡ **Как протестировать**',
+		'Открыть страницу.',
+	].join('\n'));
+	const missingSectionSummary = summarizePromptReport([
+		'➡ **Отчет**',
+		'Состояние на 24.10: функционал готов.',
+		'➡ **Проекты**',
+		'api',
+	].join('\n'));
+
+	assert.equal(emptySectionSummary, '');
+	assert.equal(missingSectionSummary, '');
+});
+
+/** Проверяет, что строки, похожие на заголовки, не обрывают раздел «Что сделано». */
+test('summarizePromptReport keeps heading-like content lines inside the done section', () => {
+	const templateSummary = summarizePromptReport([
+		'➡ **Что сделано**',
+		'Добавлен экспорт.',
+		'Далее, при открытии страницы:',
+		'- выводится таблица.',
+		'➡ **Далее**',
+		'Действий нет.',
+	].join('\n'));
+	const numberedSummary = summarizePromptReport([
+		'Что сделано',
+		'Добавлен экспорт.',
+		'1. Примеры:',
+		'- запрос А.',
+		'Как протестировать',
+		'Открыть страницу.',
+	].join('\n'));
+
+	assert.equal(templateSummary, 'Добавлен экспорт. Далее, при открытии страницы: - выводится таблица.');
+	assert.equal(numberedSummary, 'Добавлен экспорт. 1. Примеры: - запрос А.');
+});
+
 test('summarizePromptReport truncates long content with ellipsis', () => {
 	const summary = summarizePromptReport('a'.repeat(560));
 	assert.equal(summary.length, 500);

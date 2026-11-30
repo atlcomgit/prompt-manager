@@ -6,6 +6,11 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-11-30
+
+#### Fixed
+- Show only the «Что сделано» / «What changed» section of a report in the statistics «Что сделано» column and exports. Reports in the `➡ **…**` template no longer include the report, projects, environment and later sections there. An empty section, or a template report without that section, shows a dash instead of the whole report.
+
 ### 2026-11-27
 
 #### Added

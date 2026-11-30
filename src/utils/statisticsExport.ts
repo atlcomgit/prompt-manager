@@ -349,7 +349,111 @@ function normalizeSummaryLine(value: string): string {
 		.trim();
 }
 
-/** Extract the user-facing completed-work section from a prompt report. */
+/**
+ * Оформление перед названием раздела отчёта: уровень Markdown-заголовка, маркер списка
+ * и метка `➡` единого шаблона отчёта.
+ */
+const REPORT_HEADING_DECORATION_PATTERN = /^\s*(#{1,6}(?=\s))?\s*(?:[-*+•]\s+)?(➡\uFE0F?)?\s*/u;
+
+/** Названия раздела «Что сделано» в русских и английских отчётах. */
+const REPORT_DONE_TITLE_PATTERN = /^(?:что\s+сделано|сделано|what\s+was\s+done|what\s+changed)(?![\p{L}\p{N}])/iu;
+
+/** Названия разделов, которые обычно следуют за «Что сделано» в отчётах без шаблона `➡`. */
+const REPORT_FOLLOWING_TITLE_PATTERN = new RegExp(
+	String.raw`^(?:как\s+протестировать|особенности\s+реализации|примеры|далее|`
+		+ String.raw`how\s+to\s+test|implementation\s+details|examples|next\s+steps)(?![\p{L}\p{N}])`,
+	'iu',
+);
+
+/** Закрывающее выделение и знак препинания, отделяющие название раздела от текста в той же строке. */
+const REPORT_TITLE_SEPARATOR_PATTERN = /^\s*(?:\*\*|__)?\s*[:.]?\s*(?:\*\*|__)?/;
+
+/** Наибольшая длина уточнения в заголовке вида «Что сделано в ol-api:»; более длинная строка считается текстом. */
+const REPORT_TITLE_CLARIFICATION_MAX_LENGTH = 60;
+
+/** Заголовок раздела, распознанный в одной подготовленной строке отчёта. */
+interface ReportSectionHeading {
+	/**
+	 * `done` — «Что сделано», `other` — известный следующий раздел,
+	 * `unknown` — размеченный заголовок другого раздела.
+	 */
+	kind: 'done' | 'other' | 'unknown';
+	/** Заголовок единого шаблона, начинающийся с `➡`. */
+	isTemplateHeading: boolean;
+	/** Уровень Markdown-заголовка или 0, если строка не является Markdown-заголовком. */
+	level: number;
+	/** Текст после названия в той же строке, например после «Сделано:» или «Что сделано в api». */
+	inlineText: string;
+}
+
+/**
+ * Распознаёт заголовок раздела отчёта в одной строке.
+ * Строка без разметки считается заголовком, если известное название стоит отдельно, завершается `:` / `.` /
+ * выделением или имеет короткое уточнение с двоеточием («Что сделано в ol-api:»).
+ * Предложение вида «Сделано много правок» остаётся текстом раздела.
+ * Тесты: tests/statisticsExport.test.ts (summarizePromptReport).
+ */
+function parseReportSectionHeading(line: string): ReportSectionHeading | null {
+	const decoration = REPORT_HEADING_DECORATION_PATTERN.exec(line);
+	const level = decoration?.[1]?.length ?? 0;
+	const isTemplateHeading = Boolean(decoration?.[2]);
+	const isMarkedHeading = level > 0 || isTemplateHeading;
+	const title = line.slice(decoration?.[0].length ?? 0).replace(/^(?:\*\*|__)\s*/, '');
+	const doneTitleMatch = REPORT_DONE_TITLE_PATTERN.exec(title);
+	const titleMatch = doneTitleMatch ?? REPORT_FOLLOWING_TITLE_PATTERN.exec(title);
+
+	if (!titleMatch) {
+		return isMarkedHeading ? { kind: 'unknown', isTemplateHeading, level, inlineText: '' } : null;
+	}
+
+	// Строка без разметки и разделителя считается заголовком только с коротким уточнением и двоеточием.
+	const rest = title.slice(titleMatch[0].length);
+	const separator = REPORT_TITLE_SEPARATOR_PATTERN.exec(rest)?.[0] ?? '';
+	const hasSeparator = separator.trim().length > 0;
+	const trailingText = rest.slice(separator.length).trim();
+	const isClarifiedTitle = trailingText.endsWith(':')
+		&& trailingText.length <= REPORT_TITLE_CLARIFICATION_MAX_LENGTH;
+	if (!isMarkedHeading && !hasSeparator && trailingText && !isClarifiedTitle) {
+		return null;
+	}
+
+	return {
+		kind: doneTitleMatch ? 'done' : 'other',
+		isTemplateHeading,
+		level,
+		inlineText: trailingText,
+	};
+}
+
+/**
+ * Проверяет, завершает ли заголовок раздел «Что сделано».
+ * Раздел из шаблона `➡` завершается только следующим заголовком шаблона: строки вроде «Далее, …:» внутри
+ * него остаются текстом. В остальных отчётах раздел завершают известные названия и Markdown-заголовки
+ * того же или более высокого уровня; повторные «Что сделано …» (например, по проектам) и более глубокие
+ * подзаголовки остаются внутри.
+ */
+function isReportDoneSectionEnd(heading: ReportSectionHeading, doneHeading: ReportSectionHeading): boolean {
+	if (doneHeading.isTemplateHeading) {
+		return heading.isTemplateHeading;
+	}
+
+	if (heading.isTemplateHeading || heading.kind === 'other') {
+		return true;
+	}
+
+	if (heading.kind === 'done') {
+		return false;
+	}
+
+	return doneHeading.level > 0 && heading.level > 0 && heading.level <= doneHeading.level;
+}
+
+/**
+ * Выделяет из отчёта промпта раздел «Что сделано» («What changed»).
+ * Пустой раздел и отчёт по шаблону `➡` без этого раздела дают пустую строку, а не остальные разделы отчёта.
+ * Отчёт без шаблона и без раздела возвращается целиком.
+ * Тесты: tests/statisticsExport.test.ts (summarizePromptReport).
+ */
 function extractDoneSection(text: string): string {
 	const preparedText = text
 		.replace(/\r/g, '')
@@ -358,27 +462,34 @@ function extractDoneSection(text: string): string {
 		.replace(/\n{2,}/g, '\n')
 		.trim();
 
-	// The section detector is split into readable fragments to keep the export parser maintainable.
-	const headingPrefix = String.raw`\s*(?:[-*+]\s*)?(?:\*\*|__)?`;
-	const headingSuffix = String.raw`(?:\*\*|__)?\s*[:.]?`;
-	const doneHeading = String.raw`(?:что\s+сделано|сделано|what\s+was\s+done)`;
-	const nextHeading = String.raw`(?:как\s+протестировать|особенности\s+реализации|примеры|`
-		+ String.raw`how\s+to\s+test|implementation\s+details|examples)`;
-	const doneSectionPattern = new RegExp(
-		String.raw`(?:^|\n)`
-			+ headingPrefix
-			+ doneHeading
-			+ headingSuffix
-			+ String.raw`\s*([\s\S]*?)(?=\n`
-			+ headingPrefix
-			+ nextHeading
-			+ headingSuffix
-			+ String.raw`|$)`,
-		'i',
-	);
-	const doneSectionMatch = doneSectionPattern.exec(preparedText);
-	const candidate = doneSectionMatch?.[1] || preparedText;
-	return normalizeSummaryLine(candidate.replace(/\r?\n/g, ' '));
+	const lines = preparedText.split('\n');
+
+	// Заголовок шаблона `➡ **Что сделано**` приоритетнее строк «Сделано …:» в других разделах;
+	// без него раздел открывает первый найденный заголовок «Что сделано».
+	const headings = lines.map(line => parseReportSectionHeading(line));
+	const templateDoneLineIndex = headings.findIndex(heading => heading?.kind === 'done' && heading.isTemplateHeading);
+	const doneLineIndex = templateDoneLineIndex >= 0
+		? templateDoneLineIndex
+		: headings.findIndex(heading => heading?.kind === 'done');
+	const doneHeading = doneLineIndex >= 0 ? headings[doneLineIndex] : null;
+	if (!doneHeading) {
+		// В отчёте по шаблону отсутствие раздела означает, что сделанное не описано.
+		const isTemplateReport = headings.some(heading => heading?.isTemplateHeading);
+		return isTemplateReport ? '' : normalizeSummaryLine(preparedText.replace(/\n/g, ' '));
+	}
+
+	// Удаляется только название раздела; следующие строки сохраняются до начала следующего раздела.
+	const sectionLines = doneHeading.inlineText ? [doneHeading.inlineText] : [];
+	for (let index = doneLineIndex + 1; index < lines.length; index++) {
+		const heading = headings[index];
+		if (heading && isReportDoneSectionEnd(heading, doneHeading)) {
+			break;
+		}
+
+		sectionLines.push(lines[index]);
+	}
+
+	return normalizeSummaryLine(sectionLines.join(' '));
 }
 
 /** Summarize a prompt report for compact statistics export rows. */

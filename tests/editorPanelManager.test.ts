@@ -1,14 +1,17 @@
 import { normalizePromptEditorLayout } from '../src/types/promptEditorLayout.js';
 import { normalizePromptDashboardLayouts } from '../src/types/promptDashboard.js';
 import { normalizePromptDashboardPreferences, type DashboardQuickCommandTarget } from '../src/types/promptDashboardPreferences.js';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import Module from 'node:module';
 import { DASHBOARD_QUICK_COMMAND_REPLY_TIMEOUT_MS, DASHBOARD_QUICK_COMMAND_TIMEOUT_MS, EDITOR_WEBVIEW_ASSET_VERSION } from '../src/constants/webview.js';
 import { buildSaveQueueKey } from '../src/utils/promptSaveQueue.js';
+import { adoptCreatedPromptId, applyPromptFieldChanges, mergeEnrichedPrompt, shouldApplyPromptSaveResult } from '../src/utils/promptSaveFeedback.js';
+import { diffPromptFormSyncFields } from '../src/utils/promptExternalSync.js';
+import { importStorageService } from './storageServiceFixture.js';
 import { confirmDashboardQuickCommand, type PendingDashboardQuickCommand } from '../src/utils/promptDashboard.js';
 import type { OpenCodeCliRequest, OpenCodeCliService } from '../src/services/openCodeCliService.js';
 
@@ -29,6 +32,10 @@ let vscodeDashboardEditorLayout: unknown;
 const vscodeTextDocuments: any[] = [];
 const vscodeTextDocumentChangeListeners = new Set<(event: { document: any }) => void>();
 const vscodeWorkspaceFiles = new Map<string, string>();
+/** Для файловой проверки менеджер и хранилище читают один и тот же отчёт. */
+let editorFixtureRoot: string | undefined;
+/** Имитирует недоступность резервного редактора независимо от записи файлов. */
+let rejectUntitledRecovery = false;
 let vscodeExecuteCommandHandler: ((id: string, ...args: unknown[]) => Promise<unknown>) | undefined;
 /** Подменяет запись в буфер обмена, например незавершающейся записью браузера без фокуса окна. */
 let vscodeClipboardWriteHandler: ((value: string) => Promise<void>) | undefined;
@@ -40,6 +47,7 @@ let vscodeActiveTextEditor: any;
 let vscodeActiveTerminal: { creationOptions: { env: Record<string, string> } } | undefined;
 let vscodeWindowFocused = true;
 let chooseHistoryRevision: ((items: Array<{ entryId: string }>) => { entryId: string }) | undefined;
+let chooseErrorAction: ((actions: string[]) => Promise<string | undefined>) | undefined;
 /** Тип клиента отделён от Linux-хоста, чтобы проверить запрет серверных клавиш в туннеле. */
 let vscodeUiKind = 1;
 let vscodeRemoteName: string | undefined;
@@ -68,6 +76,9 @@ function createDisposable() {
 }
 
 function resetVsCodeCommandMock() {
+	chooseErrorAction = undefined;
+	editorFixtureRoot = undefined;
+	rejectUntitledRecovery = false;
 	vscodeCommandCalls.length = 0;
 	vscodeNotices.length = 0;
 	vscodeConfigurationUpdates.length = 0;
@@ -480,6 +491,7 @@ function createVsCodeMock() {
 			workspaceFolders: [{ uri: { fsPath: '/tmp/workspace' } }],
 			textDocuments: vscodeTextDocuments,
 			openTextDocument: async (input?: { content?: string; language?: string; fsPath?: string; toString?: () => string } | string) => {
+				if (typeof input === 'object' && input.language === 'json' && rejectUntitledRecovery) { throw new Error('Editor unavailable'); }
 				if (typeof input === 'string') {
 					return createMockTextDocument('', 'plaintext');
 				}
@@ -519,9 +531,12 @@ function createVsCodeMock() {
 			onDidCloseTextDocument: () => createDisposable(),
 			createFileSystemWatcher: (pattern?: unknown) => createWatcher(pattern),
 			fs: {
-				stat: async () => ({ mtime: Date.now() }),
+				stat: async (uri: { fsPath: string }) => ({
+					mtime: editorFixtureRoot && uri.fsPath.startsWith(editorFixtureRoot + sep) ? statSync(uri.fsPath).mtimeMs : Date.now(),
+				}),
 				createDirectory: async () => undefined,
-				readFile: async () => new Uint8Array(),
+				readFile: async (uri: { fsPath: string }) => editorFixtureRoot && uri.fsPath.startsWith(editorFixtureRoot + sep)
+					? readFileSync(uri.fsPath) : new Uint8Array(),
 				writeFile: async (uri: { fsPath?: string; toString?: () => string }, content: Uint8Array) => {
 					vscodeWorkspaceFiles.set(uri.toString?.() || uri.fsPath || '', Buffer.from(content).toString('utf8'));
 				},
@@ -590,7 +605,10 @@ function createVsCodeMock() {
 			createWebviewPanel,
 			createOutputChannel: () => outputChannel,
 			showQuickPick: async (items: Array<{ entryId: string }>) => chooseHistoryRevision?.(items),
-			showErrorMessage: (message: string) => { vscodeNotices.push({ kind: 'error', message }); },
+			showErrorMessage: (message: string, ...actions: string[]) => {
+				vscodeNotices.push({ kind: 'error', message });
+				return actions.length ? chooseErrorAction?.(actions) : undefined;
+			},
 			showWarningMessage: (message: string) => { vscodeNotices.push({ kind: 'warning', message }); },
 			showInformationMessage: (message: string) => { vscodeNotices.push({ kind: 'info', message }); },
 		},
@@ -1915,18 +1933,19 @@ test('ready from stale editor webview asset reboots the panel before sending pro
 /** Повторное несовпадение после cache-bust открывает данные и не запускает бесконечную замену HTML. */
 test('ready asset mismatch retries once then opens the prompt without another reboot', async () => {
 	resetVsCodeCommandMock();
+	const previousAssetVersion = 'editor-webview-2026-12-01-applied-text';
 	const { manager } = await createManager({ initialPrompt: { id: 'prompt-a', promptUuid: 'uuid-a' } });
 	try {
 		await manager.openPrompt('prompt-a');
 		const panel = vscodeCreatedWebviewPanels.at(-1);
 		const key = '__prompt_editor_singleton__';
 		const firstBoot = (manager as any).panelBootIds.get(key);
-		await panel.emitMessage({ type: 'ready', bootId: firstBoot, assetVersion: 'other-build' });
+		await panel.emitMessage({ type: 'ready', bootId: firstBoot, assetVersion: previousAssetVersion });
 		const retriedBoot = (manager as any).panelBootIds.get(key);
 		assert.notEqual(retriedBoot, firstBoot);
 		const htmlAfterRetry = panel.webview.html;
 		for (let index = 0; index < 3; index++) {
-			await panel.emitMessage({ type: 'ready', bootId: retriedBoot, assetVersion: 'other-build' });
+			await panel.emitMessage({ type: 'ready', bootId: retriedBoot, assetVersion: previousAssetVersion });
 		}
 		assert.equal(panel.webview.html, htmlAfterRetry);
 		assert.equal((manager as any).panelBootIds.get(key), retriedBoot);
@@ -5731,7 +5750,7 @@ test('registerGitOverlayBuiltInRepositoryWatcher ignores noisy repository state 
 	]);
 });
 
-test('persistPromptSnapshotForSwitch keeps Description empty while still avoiding save-time AI waits', async () => {
+test('persistEditorSnapshot keeps Description empty while still avoiding save-time AI waits', async () => {
 	const { manager } = await createManager({
 		generateTitle: async () => new Promise(resolve => setTimeout(() => resolve('AI title'), 40)),
 		generateDescription: async () => new Promise(resolve => setTimeout(() => resolve('AI description'), 40)),
@@ -5742,7 +5761,7 @@ test('persistPromptSnapshotForSwitch keeps Description empty while still avoidin
 	});
 
 	const result = await Promise.race([
-		(manager as any).persistPromptSnapshotForSwitch(snapshot, null, '__prompt_editor_singleton__'),
+		(manager as any).persistEditorSnapshot(snapshot, null, '__prompt_editor_singleton__'),
 		new Promise(resolve => setTimeout(() => resolve('timeout'), 10)),
 	]);
 
@@ -5754,7 +5773,7 @@ test('persistPromptSnapshotForSwitch keeps Description empty while still avoidin
 	await new Promise(resolve => setTimeout(resolve, 60));
 });
 
-test('persistPromptSnapshotForSwitch preserves newer persisted status and report', async () => {
+test('persistEditorSnapshot preserves newer persisted status and report', async () => {
 	const { manager, getStoredPrompt } = await createManager({
 		initialPrompt: {
 			id: 'prompt-a',
@@ -5783,7 +5802,7 @@ test('persistPromptSnapshotForSwitch preserves newer persisted status and report
 		updatedAt: '2026-04-13T00:00:00.000Z',
 	});
 
-	const saved = await (manager as any).persistPromptSnapshotForSwitch(
+	const saved = await (manager as any).persistEditorSnapshot(
 		snapshot,
 		baseSnapshot,
 		'__prompt_editor_singleton__',
@@ -5950,6 +5969,754 @@ test('queued saves preserve both a stale status change and an explicit undo afte
 			]);
 		} finally { release.resolve(); manager.disposeAll(); }
 	}
+});
+
+/** Воспроизводит задержку подтверждения первой записи при работе через Tunnel. */
+test('first save accepts later project edits from its draft until the assigned id is acknowledged', async () => {
+	const draft = createPrompt({ id: '', title: 'Sample', content: 'Initial text', projects: [] });
+	const current = clonePrompt(draft);
+	const entered = createDeferred<void>();
+	const release = createDeferred<void>();
+	const { manager, getStoredPrompt, storageService } = await createManager();
+	const key = '__prompt_editor_singleton__';
+	(manager as any).panelPromptRefs.set(key, current);
+	(manager as any).syncTrackedPromptFilesForPanel = async () => { entered.resolve(); await release.promise; };
+	const messages: any[] = [];
+	const panel = { webview: { postMessage: async (message: any) => { messages.push(message); return true; } } };
+	const send = (prompt: typeof draft, revision: number, owner = current) => (manager as any).handleMessage({
+		type: 'savePrompt', source: revision === 1 ? 'manual' : 'autosave',
+		requestId: String(revision), localRevision: revision, prompt: clonePrompt(prompt),
+	}, panel, owner, key, () => true, () => undefined);
+	try {
+		const first = send(draft, 1);
+		await entered.promise;
+		const id = current.id;
+		assert.ok(id);
+		assert.ok(messages.some(m => m.type === 'promptSaving' && !m.saving && m.createdPromptId === id));
+		assert.ok(!messages.some(m => m.type === 'promptSaved'));
+		const second = send({ ...draft, projects: ['ol-api'] }, 2);
+		release.resolve();
+		await Promise.all([first, second]);
+		assert.deepEqual(getStoredPrompt()?.projects, ['ol-api']);
+
+		// До получения первого ответа форма должна сохранить заметку из другого окна.
+		await storageService.savePrompt({ ...getStoredPrompt()!, notes: 'External note' });
+		const both = { ...draft, projects: ['ol-api', 'ol-web'] };
+		await send(both, 3);
+		assert.deepEqual(getStoredPrompt()?.projects, both.projects);
+		assert.equal(getStoredPrompt()?.notes, 'External note');
+		assert.equal(getStoredPrompt()?.id, id);
+		assert.ok(!messages.some(m => m.type === 'error'));
+		// Другая форма с той же папкой и UUID не может продолжить создание промпта.
+		await send(draft, 4, clonePrompt(current));
+		assert.ok(messages.some(m => m.type === 'error' && m.requestId === '4'));
+		await send({ ...getStoredPrompt()!, id }, 5);
+		await send(draft, 6);
+		assert.ok(messages.some(m => m.type === 'error' && m.requestId === '6'));
+		assert.deepEqual(getStoredPrompt()?.projects, both.projects);
+	} finally { release.resolve(); manager.disposeAll(); }
+});
+
+/** Фоновый перенос сохраняет уже принятые и ещё не доставленные изменения формы без ID. */
+test('first save follows its local background rename for both dirty and delayed form messages', async () => {
+	resetVsCodeCommandMock();
+	const generated = createDeferred<string>();
+	const finished = createDeferred<void>();
+	const { manager, getStoredPrompt } = await createManager({
+		configurationValues: { 'promptManager.ai.enabled': true }, generateTitle: () => generated.promise,
+	});
+	const key = '__prompt_editor_singleton__';
+	manager.onDidPromptAiEnrichmentStateChange(state => { if (!state.title) { finished.resolve(); } });
+	try {
+		await manager.openPrompt('__new__');
+		const panel = vscodeCreatedWebviewPanels.at(-1)!;
+		const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: '',
+			content: 'A long enough prompt to let the title generator rename its newly created directory' };
+		await panel.emitMessage({ type: 'savePrompt', prompt: clonePrompt(draft), localRevision: 1 });
+		const firstId = getStoredPrompt()!.id;
+		const dirty = { ...draft, projects: ['api'] };
+		await panel.emitMessage({ type: 'markDirty', dirty: true, promptId: '__new__', prompt: clonePrompt(dirty), localRevision: 2 });
+		generated.resolve('Final title');
+		await finished.promise;
+		const renamed = getStoredPrompt()!;
+		assert.notEqual(renamed.id, firstId);
+		const pending = (manager as any).panelLatestPromptSnapshots.get(key);
+		assert.equal(pending.id, renamed.id);
+		assert.deepEqual(pending.projects, ['api']);
+		const late = { ...dirty, projects: ['api', 'web'] };
+		await panel.emitMessage({ type: 'markDirty', dirty: true, promptId: '__new__', prompt: clonePrompt(late), localRevision: 3 });
+		await panel.emitMessage({ type: 'savePrompt', source: 'autosave', prompt: late, localRevision: 3, requestId: 'late' });
+		assert.equal(getStoredPrompt()?.id, renamed.id);
+		assert.equal(getStoredPrompt()?.title, 'Final title');
+		assert.deepEqual(getStoredPrompt()?.projects, ['api', 'web']);
+		assert.ok(panel.postedMessages.some((m: any) => m.type === 'promptSaved' && m.requestId === 'late'));
+	} finally { generated.resolve('Final title'); manager.disposeAll(); resetVsCodeCommandMock(); }
+});
+
+/** Два окна используют одну папку. Отложенные записи истории и времени завершаются до её удаления. */
+async function createDiskEditor(t: TestContext, enableTitle: boolean) {
+	resetVsCodeCommandMock();
+	const generated = createDeferred<string>();
+	const finished = createDeferred<void>();
+	const { manager } = await createManager({
+		configurationValues: { 'promptManager.ai.enabled': enableTitle }, generateTitle: () => generated.promise,
+	});
+	const { StorageService } = await importStorageService();
+	const root = mkdtempSync(join(tmpdir(), 'editor-save-exit-'));
+	editorFixtureRoot = root;
+	const disk = new StorageService(root);
+	const remote = new StorageService(root);
+	const background: Array<() => Promise<void>> = [];
+	for (const service of [disk, remote]) {
+		(service as any).scheduleBackgroundStorageTask = (task: () => Promise<void>) => background.push(task);
+	}
+	(manager as any).storageService = disk;
+	manager.onDidPromptAiEnrichmentStateChange(state => { if (!state.title) { finished.resolve(); } });
+	t.after(async () => {
+		generated.resolve('Generated title');
+		manager.disposeAll();
+		try {
+			await (manager as any).pendingEditorClose;
+			for (const task of background) { await task(); }
+		} finally {
+			disk.dispose(); remote.dispose();
+			await Promise.all([(disk as any).listCacheWriteQueue, (remote as any).listCacheWriteQueue]);
+			rmSync(root, { recursive: true, force: true });
+			resetVsCodeCommandMock();
+		}
+	});
+	await disk.listPrompts();
+	await manager.openPrompt('__new__');
+	const key = '__prompt_editor_singleton__';
+	const panel = vscodeCreatedWebviewPanels.at(-1)!;
+	const bootId = (manager as any).panelBootIds.get(key);
+	const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: enableTitle ? '' : 'First',
+		content: 'This prompt has enough words to generate a descriptive title for its new directory', notes: '', projects: [] };
+	const sendSave = (prompt: typeof draft, requestId: string, localRevision: number, folderIdOnly = false) =>
+		panel.emitMessage({ type: 'savePrompt', source: 'manual', bootId, requestId, localRevision, folderIdOnly,
+			prompt: clonePrompt(prompt) });
+	return { manager, disk, remote, generated, finished, panel, key, bootId, root, draft, sendSave };
+}
+
+/** Прогоняет запоздавшие сообщения страницы через хост и файловое хранилище двух окон. */
+test('open form saves its previous folder ID after a local rename and rejects an external move', async t => {
+	for (const mode of ['early-id', 'acknowledged-id', 'full-response', 'manual-rename']) {
+		await t.test(mode, async t => {
+			const { manager, disk, remote: otherWindow, generated, finished, panel, key, bootId } = await createDiskEditor(t, true);
+			const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)),
+				title: mode === 'manual-rename' ? 'First title' : '',
+				content: 'This prompt has enough words to trigger background generation of a more descriptive title' };
+			const save = (snapshot: typeof draft, requestId: string, localRevision: number) => panel.emitMessage({
+				type: 'savePrompt', source: 'manual', requestId, bootId, localRevision, prompt: clonePrompt(snapshot),
+			});
+			await save(draft, 'first', 1);
+			const early = panel.postedMessages.find((m: any) => m.requestId === 'first' && m.createdPromptId);
+			const full = panel.postedMessages.find((m: any) => m.requestId === 'first' && m.type === 'promptSaved');
+			assert.ok(early && full);
+			const firstId = early.createdPromptId;
+			let snapshot = mode === 'full-response' || mode === 'manual-rename' ? full.prompt
+				: adoptCreatedPromptId(draft, firstId, early.promptUuid);
+			if (mode !== 'early-id') {
+				await panel.emitMessage({ type: 'markDirty', bootId, promptId: firstId, dirty: true,
+					prompt: clonePrompt(snapshot), localRevision: 1 });
+			}
+			if (mode === 'manual-rename') {
+				snapshot = { ...snapshot, title: 'Final title' };
+				await save(snapshot, 'rename', 2);
+			} else {
+				generated.resolve('Final title');
+				await finished.promise;
+			}
+			const renamed = (await disk.getPromptByUuid(draft.promptUuid))!;
+			assert.ok(renamed && renamed.id !== firstId);
+			await otherWindow.savePrompt({ ...renamed, notes: 'Second window' }, { previousId: renamed.id });
+			snapshot = { ...snapshot, projects: ['api'] };
+			await panel.emitMessage({ type: 'markDirty', bootId, dirty: true, promptId: firstId,
+				prompt: clonePrompt(snapshot), localRevision: 3 });
+			await save(snapshot, 'late', 3);
+			const replies = panel.postedMessages.filter((m: any) => m.requestId === 'late');
+			assert.ok(!replies.some((m: any) => m.type === 'error'));
+			for (const type of ['promptSaved', 'prompt']) {
+				const reply = replies.find((m: any) => m.type === type);
+				assert.equal(reply?.previousId, firstId);
+				assert.ok(shouldApplyPromptSaveResult(reply.prompt.id, reply.prompt.promptUuid, reply.previousId,
+					firstId, draft.promptUuid, firstId));
+			}
+			const saved = (await otherWindow.getPrompt(renamed.id))!;
+			assert.equal(saved.title, 'Final title');
+			assert.deepEqual(saved.projects, ['api']);
+			assert.equal(saved.notes, 'Second window');
+			assert.equal(await disk.getPrompt(firstId), null);
+			// Старое имя уже могло перейти другой записи. Закрытая страница не должна изменить ни одну из них.
+			const replacement = await otherWindow.savePrompt({ ...saved, id: firstId, promptUuid: 'another-owner',
+				title: 'Another prompt', projects: ['other'] });
+			assert.equal(replacement.id, firstId);
+			await panel.emitMessage({ type: 'savePrompt', bootId: 'closed-page', requestId: 'closed',
+				prompt: { ...snapshot, projects: ['unexpected'] }, localRevision: 4 });
+			assert.deepEqual((await disk.getPrompt(renamed.id))?.projects, ['api']);
+			assert.deepEqual((await disk.getPrompt(firstId))?.projects, ['other']);
+			await otherWindow.savePrompt({ ...saved, id: 'moved-externally' }, { previousId: saved.id });
+			await save({ ...snapshot, projects: ['unexpected'] }, 'external', 5);
+			assert.ok(panel.postedMessages.some((m: any) => m.requestId === 'external'
+				&& m.type === 'error' && m.message.includes('Каталог промпта изменился')));
+			assert.deepEqual((await otherWindow.getPrompt('moved-externally'))?.projects, ['api']);
+			assert.deepEqual((await otherWindow.getPrompt(firstId))?.projects, ['other']);
+		});
+	}
+});
+
+/** Проверяет фактические файлы двух окон и принадлежность обоих подтверждений после переноса. */
+test('partial first acknowledgement and panel exit retain independent changes across renames', async t => {
+	for (const mode of ['early-save', 'close-dirty', 'close-clean', 'switch-during-rename', 'intermediate-reply']) {
+		await t.test(mode, async t => {
+			const generateTitle = mode === 'switch-during-rename' || mode === 'intermediate-reply';
+			const { manager, disk, remote, generated, finished, panel, key, bootId } = await createDiskEditor(t, generateTitle);
+			const entered = createDeferred<void>();
+			const release = createDeferred<void>();
+			const switchQueued = createDeferred<void>();
+			t.after(() => release.resolve());
+			const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: generateTitle ? '' : 'First',
+				content: 'Initial prompt with enough words for a generated title to rename its directory' };
+			const save = async (prompt: typeof draft, requestId: string, revision: number, folderIdOnly = false) => {
+				await panel.emitMessage({ type: 'savePrompt', prompt: clonePrompt(prompt), bootId, requestId,
+					localRevision: revision, folderIdOnly, source: 'manual' });
+				const replies = panel.postedMessages.filter((m: any) => m.requestId === requestId);
+				assert.ok(!replies.some((m: any) => m.type === 'error'));
+				return replies.find((m: any) => m.type === 'promptSaved').prompt;
+			};
+			const first = await save(draft, 'first', 1);
+			const ack = panel.postedMessages.find((m: any) => m.requestId === 'first' && m.createdPromptId);
+			const early = { ...adoptCreatedPromptId(draft, ack.createdPromptId, ack.promptUuid), projects: ['api'] };
+			const dirty = (prompt: typeof draft) => panel.emitMessage({ type: 'markDirty', dirty: true, bootId,
+				promptId: prompt.id || '__new__', prompt: clonePrompt(prompt), localRevision: 2, folderIdOnly: true });
+			if (!generateTitle) {
+				const external = await remote.savePrompt({ ...first, content: 'External text', notes: 'External note' }, { previousId: first.id });
+				if (mode === 'early-save') {
+					await dirty(early);
+					await save(early, 'second', 2, true);
+					assert.deepEqual((await remote.getPrompt(first.id))?.projects, ['api']);
+					await save({ ...early, projects: [] }, 'undo', 3, true);
+				} else {
+					const changedAt = Date.parse(external.updatedAt);
+					if (mode === 'close-dirty') {
+						await panel.emitMessage({ type: 'markDirty', dirty: true, bootId, localRevision: 2, promptId: first.id,
+							prompt: { ...first, projects: ['api'] }, configFieldChangedAt: { projects: changedAt + 1 } });
+					}
+					await manager.handleExternalPromptConfigChanges([{ id: first.id, archived: false, kind: 'changed',
+						config: external, uri: disk.getPromptConfigUri(first.id), externalChangedAt: changedAt }]);
+					await remote.savePrompt({ ...first, id: 'other', promptUuid: 'other-uuid', title: 'Other' });
+					panel.dispose();
+					await manager.openPrompt('other');
+					assert.equal((manager as any).panelPromptRefs.get(key).id, 'other');
+				}
+				const saved = (await remote.getPrompt(first.id))!;
+				assert.deepEqual(saved.projects, mode === 'close-dirty' ? ['api'] : []);
+				assert.equal(saved.content, 'External text');
+				assert.equal(saved.notes, 'External note');
+			} else if (mode === 'switch-during-rename') {
+				await remote.savePrompt({ ...first, id: 'other', promptUuid: 'other-uuid', title: 'Other' });
+				await dirty(early);
+				const write = disk.savePrompt.bind(disk);
+				disk.savePrompt = async (p, opts) => {
+					if (opts?.skipHistory && p.title === 'Generated title') { entered.resolve(); await release.promise; }
+					return write(p, opts);
+				};
+				generated.resolve('Generated title');
+				await entered.promise;
+				const enqueue = (manager as any).enqueuePromptSaveOperation.bind(manager);
+				(manager as any).enqueuePromptSaveOperation = (...args: unknown[]) => {
+					const queued = enqueue(...args);
+					switchQueued.resolve();
+					return queued;
+				};
+				const switching = manager.openPrompt('other');
+				await switchQueued.promise;
+				release.resolve();
+				await switching;
+				await finished.promise;
+				const saved = (await remote.getPromptByUuid(first.promptUuid))!;
+				assert.equal(saved.title, 'Generated title');
+				assert.deepEqual(saved.projects, ['api']);
+				assert.equal(await remote.getPrompt(first.id), null);
+				assert.equal((manager as any).panelPromptRefs.get(key).id, 'other');
+			} else {
+				generated.resolve('Generated title');
+				await finished.promise;
+				const middle = (await disk.getPromptByUuid(first.promptUuid))!;
+				const final = await save({ ...early, title: 'Manual final title' }, 'late', 2, true);
+				assert.notEqual(middle.id, final.id);
+				for (const type of ['promptSaved', 'prompt']) {
+					const reply = panel.postedMessages.find((m: any) => m.type === type && m.requestId === 'late');
+					assert.equal(reply.movedFromId, middle.id);
+					for (const visible of [first.id, middle.id, final.id]) {
+						assert.ok(shouldApplyPromptSaveResult(final.id, final.promptUuid, reply.previousId,
+							visible, first.promptUuid, first.id, reply.movedFromId));
+					}
+					assert.ok(!shouldApplyPromptSaveResult(final.id, final.promptUuid, reply.previousId,
+						middle.id, 'other-uuid', first.id, reply.movedFromId));
+				}
+				assert.deepEqual((await remote.getPrompt(final.id))?.projects, ['api']);
+			}
+		});
+	}
+});
+
+/** Временная занятость допускает один повтор, постоянный отказ сохраняет восстанавливаемый JSON отдельно. */
+test('closing retries a busy write once and preserves the full draft when storage still fails', async t => {
+	for (const mode of ['transient', 'persistent', 'recovery-storage-unavailable']) {
+		await t.test(mode, async t => {
+			const { manager, disk, remote, panel, root, draft, sendSave } = await createDiskEditor(t, false);
+			const { StateService } = await importEditorPanelManager();
+			const recovery = new StateService({ storageUri: { fsPath: join(root, 'private') } } as any);
+			(manager as any).stateService.writePromptRecovery = mode === 'recovery-storage-unavailable'
+				? async () => { throw new Error('Recovery unavailable'); } : recovery.writePromptRecovery.bind(recovery);
+			await sendSave(draft, 'first', 1);
+			const saved = (await disk.getPromptByUuid(draft.promptUuid))!;
+			const edited = { ...saved, content: 'Text before close', notes: 'Unsent note', projects: ['api'] };
+			const entered = createDeferred<void>();
+			const release = createDeferred<void>();
+			t.after(() => release.resolve());
+			const write = disk.savePrompt.bind(disk);
+			let writes = 0;
+			disk.savePrompt = async (prompt, options) => {
+				if (++writes === 1) { entered.resolve(); await release.promise; }
+				if (writes === 1 || mode !== 'transient') { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); }
+				return write(prompt, options);
+			};
+			const saving = sendSave(edited, 'last', 2);
+			await entered.promise;
+			panel.dispose();
+			release.resolve();
+			await saving;
+			await (manager as any).pendingEditorClose;
+			assert.equal(writes, 2);
+			const stored = (await remote.getPrompt(saved.id))!;
+			if (mode === 'recovery-storage-unavailable') {
+				assert.equal(stored.content, saved.content);
+				assert.deepEqual(JSON.parse(vscodeActiveTextEditor.document.getText()), edited);
+			} else if (mode === 'persistent') {
+				assert.equal(stored.content, saved.content);
+				const uri = vscodeActiveTextEditor.document.uri;
+				assert.equal(dirname(uri.fsPath), join(root, 'private', 'prompt-recovery'));
+				assert.deepEqual(JSON.parse(readFileSync(uri.fsPath, 'utf8')), edited);
+			} else {
+				assert.equal(stored.content, edited.content);
+				assert.deepEqual(stored.projects, edited.projects);
+				assert.equal(stored.notes, edited.notes);
+			}
+		});
+	}
+});
+
+/** Подтверждённое страницей внешнее поле не становится пользовательской правкой при следующем переносе. */
+test('external config seen by the page preserves the next disk version and allows an explicit undo', async t => {
+	const { manager, disk, remote, generated, finished, panel, bootId, draft, sendSave } = await createDiskEditor(t, true);
+	const entered = createDeferred<void>();
+	const release = createDeferred<void>();
+	t.after(() => release.resolve());
+	const sync = (manager as any).syncTrackedPromptFilesForPanel.bind(manager);
+	let waiting = true;
+	(manager as any).syncTrackedPromptFilesForPanel = async (...args: unknown[]) => {
+		if (waiting) { waiting = false; entered.resolve(); await release.promise; }
+		return sync(...args);
+	};
+	const firstWrite = sendSave(draft, 'first', 1);
+	await entered.promise;
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const posted = await remote.savePrompt({ ...first, notes: 'Version one' }, { previousId: first.id });
+	await manager.handleExternalPromptConfigChanges([{ id: first.id, archived: false, kind: 'changed', config: posted,
+		uri: disk.getPromptConfigUri(first.id), externalChangedAt: Date.parse(posted.updatedAt) }]);
+	const shown = panel.postedMessages.find((m: any) => m.type === 'prompt' && m.reason === 'external-config').prompt;
+	assert.equal(shown.notes, 'Version one');
+	await panel.emitMessage({ type: 'promptExternalConfigApplied', bootId, id: first.id, promptUuid: first.promptUuid,
+		fields: [{ field: 'notes', value: shown.notes }] });
+	release.resolve();
+	await firstWrite;
+	generated.resolve('Renamed title');
+	await finished.promise;
+	const renamed = (await disk.getPromptByUuid(draft.promptUuid))!;
+	assert.notEqual(renamed.id, first.id);
+	await remote.savePrompt({ ...renamed, notes: 'Version two' }, { previousId: renamed.id });
+	const edit = { ...draft, id: first.id, notes: shown.notes, projects: ['api'] };
+	await sendSave(edit, 'projects', 2, true);
+	const saved = (await remote.getPrompt(renamed.id))!;
+	assert.deepEqual(saved.projects, ['api']);
+	assert.equal(saved.notes, 'Version two');
+	await sendSave({ ...edit, notes: '' }, 'clear-note', 3, true);
+	assert.equal((await remote.getPrompt(renamed.id))?.notes, '');
+});
+
+/** При двух быстрых сохранениях первое подтверждение устарело, а второе относится к той же открытой форме. */
+test('latest request accepts a repeated save after an intermediate rename despite an obsolete earlier request', async t => {
+	const { disk, generated, finished, panel, draft, sendSave } = await createDiskEditor(t, true);
+	await sendSave(draft, 'first', 1);
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	generated.resolve('Intermediate title');
+	await finished.promise;
+	const intermediate = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const edit = { ...draft, id: first.id, title: 'Manual final title', projects: ['api'] };
+	await Promise.all([sendSave(edit, 'manual-1', 2, true), sendSave(edit, 'manual-2', 2, true)]);
+	for (const type of ['promptSaved', 'prompt']) {
+		const replies = panel.postedMessages.filter((m: any) => m.type === type && m.requestId?.startsWith('manual-'));
+		assert.equal(replies.length, 2);
+		for (const reply of replies) {
+			const accepts = (uuid: string, active?: string) => shouldApplyPromptSaveResult(reply.prompt.id, reply.prompt.promptUuid,
+				reply.previousId, intermediate.id, uuid, intermediate.id, reply.movedFromId, reply.requestId, active);
+			assert.equal(accepts(first.promptUuid, 'manual-2'), reply.requestId === 'manual-2');
+			assert.equal(accepts('other-uuid', 'manual-2'), false);
+			if (reply.requestId === 'manual-2') { assert.equal(accepts(first.promptUuid), false); }
+		}
+	}
+	assert.equal((await disk.getPromptByUuid(first.promptUuid))?.title, edit.title);
+});
+
+/** Локальный выбор проектов и внешние файлы сохраняются до и после получения страницей фонового переименования. */
+test('closing or switching after enrichment preserves edits from both windows', async t => {
+	for (const exit of ['close', 'switch']) {
+		for (const delivered of [false, true]) {
+			await t.test(`${exit}, rename delivered: ${delivered}`, async t => {
+				const { manager, disk, remote, generated, finished, panel, key, bootId, draft, sendSave } = await createDiskEditor(t, true);
+				await sendSave(draft, 'first', 1);
+				const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+				await remote.savePrompt({ ...first, id: 'other', promptUuid: 'other-uuid', title: 'Other' });
+				const local = { ...first, projects: ['api'], description: 'Local description' };
+				const dirty = (prompt: typeof local, localRevision: number) => panel.emitMessage({
+					type: 'markDirty', bootId, dirty: true, promptId: prompt.id, prompt: clonePrompt(prompt), localRevision,
+				});
+				await dirty(local, 2);
+				const external = await remote.savePrompt({ ...first, content: 'Remote text', notes: 'Remote note' }, { previousId: first.id });
+				// Второе окно успевает записать ещё одно поле между чтением для генератора и блокировкой записи.
+				const write = disk.savePrompt.bind(disk);
+				disk.savePrompt = async (prompt, options) => {
+					if (options?.skipHistory && prompt.title === 'Generated title') {
+						await remote.savePrompt({ ...external, favorite: true }, { previousId: first.id });
+					}
+					return write(prompt, options);
+				};
+				generated.resolve('Generated title');
+				await finished.promise;
+				const message = panel.postedMessages.find((m: any) => m.type === 'prompt' && m.reason === 'ai-enrichment');
+				assert.notEqual(message.prompt.id, first.id);
+				const check = (p: typeof local) => {
+					assert.equal(p.content, 'Remote text');
+					assert.equal(p.notes, 'Remote note');
+					assert.equal(p.favorite, true);
+					assert.deepEqual(p.projects, ['api']);
+					assert.equal(p.description, 'Local description');
+				};
+				if (delivered) {
+					const visible = mergeEnrichedPrompt(local, message.prompt, message.enrichmentChanges);
+					check(visible);
+					await dirty(visible, 3);
+				}
+				if (exit === 'close') {
+					panel.dispose();
+					await (manager as any).pendingEditorClose;
+				} else {
+					await manager.openPrompt('other');
+					assert.equal((manager as any).panelPromptRefs.get(key).id, 'other');
+				}
+				const saved = (await remote.getPromptByUuid(first.promptUuid))!;
+				check(saved);
+				assert.equal(saved.title, 'Generated title');
+				assert.equal(await remote.getPrompt(first.id), null);
+			});
+		}
+	}
+});
+
+/** Восстановление из памяти не выдаёт черновик за сохранённую версию и оставляет резерв до записи файлов. */
+test('reopened in-memory recovery saves on close and retains independent disk changes', async t => {
+	const { manager, disk, remote, panel, bootId, key, draft, sendSave } = await createDiskEditor(t, false);
+	await sendSave(draft, 'first', 1);
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const local = { ...first, content: 'Recovered text', projects: ['api'] };
+	await panel.emitMessage({ type: 'markDirty', bootId, dirty: true, localRevision: 2, promptId: first.id, prompt: local });
+	const write = disk.savePrompt.bind(disk);
+	disk.savePrompt = async () => { throw Object.assign(new Error('No write access'), { code: 'EACCES' }); };
+	(manager as any).stateService.writePromptRecovery = async () => { throw new Error('Backup unavailable'); };
+	rejectUntitledRecovery = true;
+	panel.dispose();
+	await (manager as any).pendingEditorClose;
+	assert.equal((manager as any).recoveryDrafts.size, 1);
+	assert.equal((await remote.getPrompt(first.id))?.content, first.content);
+
+	disk.savePrompt = write;
+	rejectUntitledRecovery = false;
+	await remote.savePrompt({ ...first, notes: 'Changed while closed' }, { previousId: first.id });
+	await manager.openPrompt(first.id);
+	const recoveredPanel = vscodeCreatedWebviewPanels.at(-1)!;
+	assert.equal((manager as any).recoveryDrafts.size, 1);
+	assert.equal((manager as any).panelBasePrompts.get(key).content, first.content);
+	assert.equal((manager as any).panelPromptRefs.get(key).content, local.content);
+	const open = (manager as any).pendingReadyPromptMessages.get(key);
+	assert.equal(open.recoveredDraft, true);
+	assert.equal(open.prompt.notes, 'Changed while closed');
+	const latest = (await remote.getPrompt(first.id))!;
+	await remote.savePrompt({ ...latest, notes: 'Changed after reopen' }, { previousId: first.id });
+	recoveredPanel.dispose();
+	await (manager as any).pendingEditorClose;
+	const saved = (await remote.getPrompt(first.id))!;
+	assert.equal(saved.content, local.content);
+	assert.deepEqual(saved.projects, local.projects);
+	assert.equal(saved.notes, 'Changed after reopen');
+	assert.equal((manager as any).recoveryDrafts.size, 0);
+});
+
+/** После раннего ID пользователь может вернуть старый текст или поменять только проекты поверх поздней записи. */
+test('content shown after enrichment becomes the basis for explicit reverts and independent edits', async t => {
+	for (const revert of [true, false]) {
+		await t.test(revert ? 'explicit revert' : 'second external write', async t => {
+			const { manager, disk, remote, generated, finished, panel, bootId, draft, sendSave } = await createDiskEditor(t, true);
+			const entered = createDeferred<void>();
+			const release = createDeferred<void>();
+			t.after(() => release.resolve());
+			const sync = (manager as any).syncTrackedPromptFilesForPanel.bind(manager);
+			let hold = true;
+			(manager as any).syncTrackedPromptFilesForPanel = async (...args: unknown[]) => {
+				if (hold) { hold = false; entered.resolve(); await release.promise; }
+				return sync(...args);
+			};
+			const firstWrite = sendSave(draft, 'first', 1);
+			await entered.promise;
+			const early = panel.postedMessages.find((m: any) => m.requestId === 'first' && m.createdPromptId);
+			const local = { ...adoptCreatedPromptId(draft, early.createdPromptId, early.promptUuid), projects: ['api'] };
+			const dirty = (prompt: typeof local, revision: number) => panel.emitMessage({ type: 'markDirty', dirty: true,
+				bootId, promptId: prompt.id, localRevision: revision, folderIdOnly: true, prompt: clonePrompt(prompt) });
+			await dirty(local, 2);
+			release.resolve();
+			await firstWrite;
+			const first = (await disk.getPrompt(local.id))!;
+			await remote.savePrompt({ ...first, content: 'Shown text', report: 'Shown report' }, { previousId: first.id });
+			generated.resolve('Generated title');
+			await finished.promise;
+			const reply = panel.postedMessages.find((m: any) => m.type === 'prompt' && m.reason === 'ai-enrichment');
+			const visible = mergeEnrichedPrompt(local, reply.prompt, reply.enrichmentChanges);
+			const accepted = diffPromptFormSyncFields(local, visible);
+			assert.ok(accepted.includes('content') && accepted.includes('report'));
+			assert.equal(visible.content, 'Shown text');
+			await panel.emitMessage({ type: 'promptExternalConfigApplied', bootId, id: visible.id, promptUuid: visible.promptUuid,
+				fields: accepted.map(field => ({ field, value: visible[field] })) });
+			const edited = { ...visible, content: revert ? draft.content : visible.content,
+				report: revert ? draft.report : visible.report, projects: ['api', 'web'] };
+			if (!revert) {
+				const diskPrompt = (await remote.getPrompt(visible.id))!;
+				await remote.savePrompt({ ...diskPrompt, content: 'Latest external text', report: 'Latest external report' },
+					{ previousId: visible.id });
+			}
+			await dirty(edited, 3);
+			await sendSave(edited, 'manual', 3, true);
+			assert.ok(panel.postedMessages.some((m: any) => m.type === 'promptSaved' && m.requestId === 'manual'));
+			const saved = (await remote.getPrompt(visible.id))!;
+			assert.equal(saved.content, revert ? draft.content : 'Latest external text');
+			assert.equal(saved.report, revert ? draft.report : 'Latest external report');
+			assert.deepEqual(saved.projects, ['api', 'web']);
+		});
+	}
+});
+
+/** Отдельная копия из памяти остаётся доступна, когда прежнее имя перешло другому промпту. */
+test('memory recovery opens an independent JSON copy after an external move and folder reuse', async t => {
+	const { manager, disk, remote, panel, bootId, draft, sendSave } = await createDiskEditor(t, false);
+	const press = createDeferred<string>();
+	let button = '';
+	chooseErrorAction = actions => { button = actions[0]; return press.promise; };
+	await sendSave(draft, 'first', 1);
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const local = { ...first, content: 'Unwritten local text', notes: 'Recovery note', projects: ['local'] };
+	await panel.emitMessage({ type: 'markDirty', dirty: true, bootId, promptId: first.id, localRevision: 2, prompt: local });
+	const moved = await remote.savePrompt({ ...first, title: 'New location', id: 'new-location', notes: 'Remote note' },
+		{ previousId: first.id });
+	const other = await remote.savePrompt({ ...first, promptUuid: 'another-owner', content: 'Other prompt' });
+	(manager as any).stateService.writePromptRecovery = async () => { throw new Error('Recovery unavailable'); };
+	rejectUntitledRecovery = true;
+	panel.dispose();
+	await (manager as any).pendingEditorClose;
+	assert.ok(button);
+	await manager.openRecoveryDraft();
+	assert.equal((manager as any).recoveryDrafts.size, 1);
+	rejectUntitledRecovery = false;
+	press.resolve(button);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.deepEqual(JSON.parse(vscodeActiveTextEditor.document.getText()), local);
+	await manager.openPrompt(moved.id);
+	await manager.openRecoveryDraft();
+	const document = vscodeActiveTextEditor.document;
+	assert.equal(document.languageId, 'json');
+	assert.match(document.uri.toString(), /^untitled:/);
+	assert.deepEqual(JSON.parse(document.getText()), local);
+	assert.equal((manager as any).recoveryDrafts.size, 1);
+	assert.equal((await disk.getPrompt(moved.id))?.notes, 'Remote note');
+	assert.equal((await disk.getPrompt(other.id))?.content, 'Other prompt');
+});
+
+/** Выбор резерва различает две задачи с одним именем, отмена сохраняет обе записи. */
+test('recovery picker opens the selected draft and preserves both copies on cancellation', async () => {
+	resetVsCodeCommandMock();
+	const { manager } = await createManager();
+	const first = createPrompt({ id: 'same', promptUuid: 'first-copy', title: 'Same', content: 'First' });
+	const second = { ...first, promptUuid: 'second-copy', content: 'Second' };
+	try {
+		rejectUntitledRecovery = true;
+		for (const draft of [first, second]) {
+			await (manager as any).openPromptRecovery(draft, null, undefined, 'Save error', false);
+		}
+		rejectUntitledRecovery = false;
+		const before = vscodeTextDocuments.length;
+		await manager.openRecoveryDraft();
+		assert.equal(vscodeTextDocuments.length, before);
+		chooseHistoryRevision = items => {
+			assert.equal(items.length, 2);
+			return items.find(item => item.entryId.includes(second.promptUuid))!;
+		};
+		await manager.openRecoveryDraft();
+		assert.deepEqual(JSON.parse(vscodeActiveTextEditor.document.getText()), second);
+		assert.equal((manager as any).recoveryDrafts.size, 2);
+	} finally { chooseHistoryRevision = undefined; manager.disposeAll(); resetVsCodeCommandMock(); }
+});
+
+/** Одни и те же правила записи действуют до и после локального переноса, включая быстрый путь смены статуса. */
+test('all editor saves retain independent fields and protect divergent report edits', async t => {
+	for (const rename of ['none', 'pending', 'delivered']) {
+		for (const conflict of [false, true]) {
+			for (const action of ['manual', 'status-change', 'switch', 'close']) {
+				await t.test(`${action}: rename=${rename}, conflict=${conflict}`, async t => {
+					const { manager, disk, remote, generated, finished, panel, key, bootId, draft, sendSave } = await createDiskEditor(t, rename !== 'none');
+					await sendSave({ ...draft, report: 'Initial report' }, 'first', 1);
+					const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+					const other = await remote.savePrompt({ ...first, id: 'other', promptUuid: 'another', title: 'Other' });
+					let local = { ...first, projects: ['api'], report: conflict ? 'Local report' : first.report };
+					const dirty = (prompt: typeof local) => panel.emitMessage({ type: 'markDirty', bootId, dirty: true,
+						localRevision: 2, promptId: prompt.id, prompt: clonePrompt(prompt) });
+					await dirty(local);
+					await remote.savePrompt({ ...first, report: 'External report', content: 'External text', notes: 'External note' },
+						{ previousId: first.id });
+					if (rename !== 'none') {
+						generated.resolve('Generated title');
+						await finished.promise;
+						assert.notEqual((await remote.getPromptByUuid(first.promptUuid))?.id, first.id);
+						if (rename === 'delivered') {
+							const reply = panel.postedMessages.find((m: any) => m.type === 'prompt' && m.reason === 'ai-enrichment');
+							const visible = mergeEnrichedPrompt(local, reply.prompt, reply.enrichmentChanges);
+							const changed = diffPromptFormSyncFields(local, visible);
+							await panel.emitMessage({ type: 'promptExternalConfigApplied', bootId, id: visible.id,
+								promptUuid: visible.promptUuid, fields: changed.map(field => ({ field, value: visible[field] })) });
+							local = visible;
+						}
+						await dirty(local);
+					}
+					if (action === 'close') {
+						panel.dispose();
+						await (manager as any).pendingEditorClose;
+					} else if (action === 'switch') {
+						await manager.openPrompt(other.id);
+						assert.equal((manager as any).panelPromptRefs.get(key).id === other.id, !conflict);
+					} else {
+						await panel.emitMessage({ type: 'savePrompt', bootId, requestId: 'last', source: action, localRevision: 2,
+							prompt: { ...local, status: action === 'status-change' ? 'review' : local.status } });
+						assert.equal(panel.postedMessages.some((m: any) => m.requestId === 'last' && m.type === 'promptSaved'), !conflict);
+					}
+					const errors = [...vscodeNotices, ...panel.postedMessages].filter((m: any) => m.kind === 'error' || m.type === 'error');
+					assert.equal(errors.some((m: any) => m.message.includes('Отчет был изменен')), conflict);
+					const saved = (await remote.getPromptByUuid(first.promptUuid))!;
+					assert.equal(saved.content, 'External text');
+					assert.equal(saved.notes, 'External note');
+					assert.equal(saved.report, 'External report');
+					assert.deepEqual(saved.projects, conflict ? [] : ['api']);
+					if (action === 'close' && conflict) { assert.equal(JSON.parse(vscodeActiveTextEditor.document.getText()).report, 'Local report'); }
+				});
+			}
+		}
+	}
+});
+
+/** Проверка конфликтов использует версию отчёта, прочитанную хранилищем под блокировкой. */
+test('report changed between the host check and storage write cancels the complete editor save', async t => {
+	const { disk, remote, panel, draft, sendSave } = await createDiskEditor(t, false);
+	await sendSave({ ...draft, report: 'Initial' }, 'first', 1);
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const write = disk.savePrompt.bind(disk);
+	disk.savePrompt = async (prompt, options) => {
+		await remote.savePrompt({ ...first, report: 'Last-minute external report' }, { previousId: first.id });
+		return write(prompt, options);
+	};
+	await sendSave({ ...first, report: 'Local report', projects: ['api'] }, 'race', 2);
+	assert.ok(panel.postedMessages.some((m: any) => m.requestId === 'race' && m.type === 'error' && m.message.includes('Отчет был изменен')));
+	const saved = (await remote.getPrompt(first.id))!;
+	assert.equal(saved.report, 'Last-minute external report');
+	assert.deepEqual(saved.projects, []);
+});
+
+/** Задержавшееся событие config.json и его ответ странице сохраняют ввод, сделанный во время синхронизации. */
+test('late config watcher cannot roll back a newer form revision at any save entry point', async t => {
+	for (const action of ['manual', 'status-change', 'switch', 'close']) {
+		await t.test(action, async t => {
+			const { manager, disk, remote, panel, key, bootId, draft, sendSave } = await createDiskEditor(t, false);
+			await sendSave(draft, 'first', 1);
+			const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+			const other = await remote.savePrompt({ ...first, id: 'other', promptUuid: 'another', title: 'Other' });
+			const dirty = (prompt: typeof first, revision: number) => panel.emitMessage({ type: 'markDirty', bootId, dirty: true,
+				localRevision: revision, promptId: first.id, prompt: clonePrompt(prompt) });
+			const local = { ...first, projects: ['api'] };
+			await dirty(local, 2);
+			const external = await remote.savePrompt({ ...first, notes: 'External note' }, { previousId: first.id });
+			const entered = createDeferred<void>(), release = createDeferred<void>();
+			t.after(() => release.resolve());
+			const sync = (manager as any).syncTrackedPromptFilesForPanel.bind(manager);
+			(manager as any).syncTrackedPromptFilesForPanel = async (...args: unknown[]) => {
+				entered.resolve(); await release.promise; return sync(...args);
+			};
+			const watcher = manager.handleExternalPromptConfigChanges([{ id: first.id, archived: false, kind: 'changed', config: external,
+				uri: disk.getPromptConfigUri(first.id), externalChangedAt: Date.parse(external.updatedAt) }]);
+			await entered.promise;
+			const newer = { ...local, projects: ['api', 'web'], content: 'Latest local text' };
+			await dirty(newer, 3);
+			release.resolve();
+			await watcher;
+			const reply = panel.postedMessages.find((m: any) => m.type === 'prompt' && m.reason === 'external-config');
+			const shown = applyPromptFieldChanges(newer, reply.prompt, reply.externalConfigChanges);
+			assert.deepEqual(shown.projects, newer.projects);
+			assert.equal(shown.content, newer.content);
+			assert.equal(shown.notes, external.notes);
+			assert.equal(applyPromptFieldChanges({ ...newer, notes: 'Typed while in transit' },
+				reply.prompt, reply.externalConfigChanges).notes, 'Typed while in transit');
+			if (action === 'switch') { await manager.openPrompt(other.id); assert.equal((manager as any).panelPromptRefs.get(key).id, other.id); }
+			else if (action === 'close') { panel.dispose(); await (manager as any).pendingEditorClose; }
+			else {
+				await panel.emitMessage({ type: 'savePrompt', source: action, bootId, requestId: 'last', localRevision: 3,
+					prompt: { ...newer, status: action === 'status-change' ? 'review' : newer.status } });
+				assert.ok(panel.postedMessages.some((m: any) => m.type === 'promptSaved' && m.requestId === 'last'));
+			}
+			const saved = (await remote.getPrompt(first.id))!;
+			assert.deepEqual(saved.projects, newer.projects);
+			assert.equal(saved.content, newer.content);
+			assert.equal(saved.notes, external.notes);
+		});
+	}
+});
+
+/** При принятом обновлении файла последующая правка имеет новую базу, даже если в форме уже менялись проекты. */
+test('an acknowledged report file update allows the next local edit to save', async t => {
+	const { manager, disk, remote, panel, bootId, draft, sendSave } = await createDiskEditor(t, false);
+	await sendSave({ ...draft, report: 'Original' }, 'first', 1);
+	const first = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const local = { ...first, projects: ['api'] };
+	const dirty = (prompt: typeof local, revision: number) => panel.emitMessage({ type: 'markDirty', dirty: true,
+		bootId, promptId: first.id, localRevision: revision, prompt: clonePrompt(prompt) });
+	await dirty(local, 2);
+	await remote.savePrompt({ ...first, report: 'Shown report' }, { previousId: first.id });
+	await (manager as any).syncPromptReportFromFileUri(disk.getPromptReportUri(first.id));
+	const notice = panel.postedMessages.find((m: any) => m.type === 'reportContentUpdated' && m.report === 'Shown report');
+	assert.ok(notice?.persisted && notice.promptId === first.id && notice.promptUuid === first.promptUuid);
+	await panel.emitMessage({ type: 'promptExternalConfigApplied', bootId, id: notice.promptId, promptUuid: notice.promptUuid,
+		fields: [{ field: 'report', value: notice.report }] });
+	const edited = { ...local, report: 'Based on shown report' };
+	await dirty(edited, 3);
+	await sendSave(edited, 'after-file-update', 3);
+	assert.ok(panel.postedMessages.some((m: any) => m.requestId === 'after-file-update' && m.type === 'promptSaved'));
+	const saved = (await remote.getPrompt(first.id))!;
+	assert.equal(saved.report, edited.report);
+	assert.deepEqual(saved.projects, ['api']);
 });
 
 test('savePrompt serializes overlapping saves for the same prompt', async () => {
@@ -12728,6 +13495,64 @@ test('openPrompt preserves a newer revision received during a pending save', asy
 		manager.disposeAll();
 		resetVsCodeCommandMock();
 	}
+});
+
+/** Переключение записывает правки, даже если второй запрос сохранения ещё не дошёл до хоста. */
+test('switching preserves a newer dirty draft on both sides of the first disk write', async () => {
+	resetVsCodeCommandMock();
+	const entered = createDeferred<void>();
+	const release = createDeferred<void>();
+	const writes: Array<{ id: string; previous?: string; projects: string[] }> = [];
+	const { manager, storageService } = await createManager({ savePrompt: async (prompt, opts) => {
+		writes.push({ id: prompt.id, previous: opts.previousId, projects: prompt.projects });
+		if (writes.length === 1) { entered.resolve(); await release.promise; }
+		return clonePrompt(prompt);
+	} });
+	const key = '__prompt_editor_singleton__';
+	const read = storageService.getPrompt;
+	storageService.getPrompt = async id => id === 'other' ? createPrompt({ id, promptUuid: 'other' }) : read(id);
+	try {
+		await manager.openPrompt('__new__');
+		const panel = vscodeCreatedWebviewPanels.at(-1)!;
+		const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: 'Sample', content: 'Text' };
+		const dirty = (projects: string[], revision: number) => panel.emitMessage({ type: 'markDirty',
+			dirty: true, prompt: { ...draft, projects }, promptId: '__new__', localRevision: revision });
+		const first = panel.emitMessage({ type: 'savePrompt', prompt: clonePrompt(draft), localRevision: 1 });
+		await entered.promise;
+		await dirty(['ol-api'], 2);
+		release.resolve();
+		await first;
+		const latest = (manager as any).panelLatestPromptSnapshots.get(key);
+		assert.equal(latest.id, writes[0].id);
+		assert.deepEqual(latest.projects, ['ol-api']);
+		await dirty(['ol-api', 'ol-web'], 3);
+		await manager.openPrompt('other');
+		assert.deepEqual(writes, [
+			{ id: latest.id, previous: undefined, projects: [] },
+			{ id: latest.id, previous: latest.id, projects: ['ol-api', 'ol-web'] },
+		]);
+	} finally { release.resolve(); manager.disposeAll(); resetVsCodeCommandMock(); }
+});
+
+/** Запоздавший выбор проектов при переходе не восстанавливает старый текст из первой записи. */
+test('switch after first save keeps content independently saved by another window', async () => {
+	resetVsCodeCommandMock();
+	const { manager, storageService, getStoredPrompt } = await createManager();
+	const key = '__prompt_editor_singleton__';
+	const read = storageService.getPrompt;
+	storageService.getPrompt = async id => id === 'other' ? createPrompt({ id, promptUuid: 'other' }) : read(id);
+	try {
+		await manager.openPrompt('__new__');
+		const panel = vscodeCreatedWebviewPanels.at(-1)!;
+		const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: 'Sample', content: 'Initial' };
+		await panel.emitMessage({ type: 'savePrompt', prompt: clonePrompt(draft), localRevision: 1 });
+		await storageService.savePrompt({ ...getStoredPrompt()!, content: 'Edited in second window' });
+		await panel.emitMessage({ type: 'markDirty', promptId: '__new__', dirty: true,
+			prompt: { ...draft, projects: ['api'] }, localRevision: 2 });
+		await manager.openPrompt('other');
+		assert.deepEqual(getStoredPrompt()?.projects, ['api']);
+		assert.equal(getStoredPrompt()?.content, 'Edited in second window');
+	} finally { manager.disposeAll(); resetVsCodeCommandMock(); }
 });
 
 /** Ошибка записи не разрешает заменить новый черновик другим промптом. */

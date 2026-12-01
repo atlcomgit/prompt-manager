@@ -2,12 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+	adoptCreatedPromptId,
 	buildReservedArchiveRenameNotice,
 	shouldApplyPromptSaveResult,
 	shouldApplyPromptAiEnrichmentState,
 	shouldApplySavedPromptToPanel,
 	shouldNotifyReservedArchiveRename,
 } from '../src/utils/promptSaveFeedback.js';
+
+/** Получение папки сохраняет локальные поля и игнорирует подтверждения других форм. */
+test('first save acknowledgement adopts only the folder and keeps newer local edits', () => {
+	const draft = { id: '', promptUuid: 'draft-uuid', projects: ['ol-api', 'ol-web'], content: 'Edited' };
+	assert.deepEqual(adoptCreatedPromptId(draft, 'saved', draft.promptUuid), { ...draft, id: 'saved' });
+	assert.equal(adoptCreatedPromptId(draft, 'saved', 'other'), draft);
+	assert.equal(adoptCreatedPromptId(draft, 'saved', ''), draft);
+	const copy = { ...draft, id: 'copy' };
+	assert.equal(adoptCreatedPromptId(copy, 'saved', draft.promptUuid), copy);
+});
 
 test('shouldApplyPromptAiEnrichmentState matches current prompt or active save id only', () => {
 	assert.equal(shouldApplyPromptAiEnrichmentState('prompt-1', '', 'prompt-1', '', null), true);

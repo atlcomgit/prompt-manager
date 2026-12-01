@@ -30,6 +30,10 @@ export const PROMPT_CONFIG_SYNC_FIELDS = [
 
 export type PromptConfigSyncField = typeof PROMPT_CONFIG_SYNC_FIELDS[number];
 
+/** Поля, которые страница может получить при слиянии с полной записью промпта, включая отдельные файлы. */
+export const PROMPT_FORM_SYNC_FIELDS = [...PROMPT_CONFIG_SYNC_FIELDS, 'content', 'report'] as const;
+export type PromptFormSyncField = typeof PROMPT_FORM_SYNC_FIELDS[number];
+
 export type PromptConfigFieldChangedAt = Partial<Record<PromptConfigSyncField, number>>;
 
 type PromptConfigComparable = Pick<Prompt, PromptConfigSyncField> | Pick<PromptConfig, PromptConfigSyncField>;
@@ -47,7 +51,8 @@ function cloneFieldValue(field: PromptConfigSyncField, value: unknown): unknown 
 	return value;
 }
 
-function areFieldValuesEqual(left: unknown, right: unknown): boolean {
+/** Сравнивает значения сериализуемых полей формы, в том числе после доставки через webview. */
+export function areFieldValuesEqual(left: unknown, right: unknown): boolean {
 	if (Array.isArray(left) && Array.isArray(right)) {
 		return JSON.stringify(left) === JSON.stringify(right);
 	}
@@ -72,6 +77,11 @@ export function diffPromptConfigSyncFields(
 	}
 
 	return changedFields;
+}
+
+/** Возвращает только значения, фактически изменившиеся в отображаемой форме. */
+export function diffPromptFormSyncFields(previous: Prompt, next: Prompt): PromptFormSyncField[] {
+	return PROMPT_FORM_SYNC_FIELDS.filter(field => !areFieldValuesEqual(previous[field], next[field]));
 }
 
 export function applyPromptConfigSnapshotToPrompt(
@@ -112,6 +122,7 @@ export function mergePromptExternalConfig(
 	externalPrompt: Prompt,
 	localFieldChangedAt: PromptConfigFieldChangedAt,
 	externalChangedAt: number | null,
+	base?: Prompt,
 ): {
 	mergedPrompt: Prompt;
 	appliedExternalFields: PromptConfigSyncField[];
@@ -130,7 +141,9 @@ export function mergePromptExternalConfig(
 
 	for (const field of PROMPT_CONFIG_SYNC_FIELDS) {
 		const localChangedAt = localFieldChangedAt[field];
-		const shouldPreserveLocalValue = typeof localChangedAt === 'number'
+		const unchangedOnDisk = base && areFieldValuesEqual(base[field], externalPrompt[field])
+			&& !areFieldValuesEqual(currentPrompt[field], externalPrompt[field]);
+		const shouldPreserveLocalValue = unchangedOnDisk || typeof localChangedAt === 'number'
 			&& Number.isFinite(localChangedAt)
 			&& (externalChangedAt === null || localChangedAt > externalChangedAt);
 

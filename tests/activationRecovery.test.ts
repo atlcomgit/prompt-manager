@@ -11,4 +11,6 @@ test('Prompt Manager startup and restored editor tab activation events are enabl
         .some((view: { id: string }) => view.id === 'promptManager.sidebar'));
     assert.ok(manifest.contributes.commands
         .some((command: { command: string }) => command.command === 'promptManager.openPrompt'));
+    assert.ok(manifest.contributes.commands
+        .some((command: { command: string }) => command.command === 'promptManager.openRecoveryDraft'));
 });

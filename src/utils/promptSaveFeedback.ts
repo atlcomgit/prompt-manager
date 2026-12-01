@@ -1,3 +1,32 @@
+import type { Prompt } from '../types/prompt.js';
+import { areFieldValuesEqual } from './promptExternalSync.js';
+
+/** Предыдущее значение поля в исходной форме. Отсутствие before означает, что поле ещё не было задано. */
+export interface PromptFieldChange { field: keyof Prompt; before?: Prompt[keyof Prompt] }
+
+/** Принимает внешние изменения, пока пользователь не изменил то же поле с момента показанной ему версии. */
+export function applyPromptFieldChanges(current: Prompt, saved: Prompt, changes: PromptFieldChange[], generatedTitle = false): Prompt {
+	const next = { ...current };
+	for (const { field, before } of changes) {
+		if (areFieldValuesEqual(current[field], before) || (generatedTitle && field === 'title' && !current.title)) {
+			Object.assign(next, { [field]: saved[field] });
+		}
+	}
+	return { ...next, updatedAt: saved.updatedAt };
+}
+
+/** После успешного локального переноса страница принимает новое имя папки вместе с внешними полями. */
+export function mergeEnrichedPrompt(current: Prompt, saved: Prompt, changes: PromptFieldChange[]): Prompt {
+	return { ...applyPromptFieldChanges(current, saved, changes, true), id: saved.id, promptUuid: saved.promptUuid };
+}
+
+/** Привязывает папку по UUID, сохраняя правки черновика, поступившие во время первой записи. */
+export function adoptCreatedPromptId<T extends { id: string; promptUuid: string }>(
+	draft: T, savedId?: string, savedUuid?: string,
+): T {
+	return !draft.id && savedId && savedUuid && savedUuid === draft.promptUuid ? { ...draft, id: savedId } : draft;
+}
+
 /** Проверяет принадлежность состояния фонового обогащения текущему промпту. */
 export function shouldApplyPromptAiEnrichmentState(
 	promptId: string | null | undefined,
@@ -31,6 +60,8 @@ export function shouldApplyPromptSaveResult(
 	currentPromptId?: string | null,
 	currentPromptUuid?: string | null,
 	activeSaveId?: string | null,
+	movedFromId?: string,
+	requestId?: string, activeRequestId?: string | null,
 ): boolean {
 	const normalizedPromptUuid = (promptUuid || '').trim();
 	const normalizedCurrentPromptUuid = (currentPromptUuid || '').trim();
@@ -38,10 +69,17 @@ export function shouldApplyPromptSaveResult(
 	const normalizedPreviousPromptId = (previousPromptId || '').trim();
 	const normalizedCurrentPromptId = (currentPromptId || '').trim();
 	const normalizedActiveSaveId = (activeSaveId || '').trim();
+	if (requestId && activeRequestId && requestId !== activeRequestId) { return false; }
 	if (normalizedPromptUuid && normalizedCurrentPromptUuid) {
+		// ID активного запроса сбрасывается при смене формы и подтверждает всю цепочку её локальных переносов.
+		if (requestId && activeRequestId && requestId === activeRequestId) {
+			return normalizedPromptUuid === normalizedCurrentPromptUuid;
+		}
+		// Во время запроса страница могла принять промежуточное локальное переименование.
+		const previousId = movedFromId && movedFromId === normalizedCurrentPromptId ? movedFromId : normalizedPreviousPromptId;
 		return shouldApplySavedPromptToPanel(normalizedPromptId, normalizedPromptUuid,
 			normalizedCurrentPromptId === '__new__' ? '' : normalizedCurrentPromptId,
-			normalizedCurrentPromptUuid, normalizedPreviousPromptId);
+			normalizedCurrentPromptUuid, previousId);
 	}
 
 	return Boolean(

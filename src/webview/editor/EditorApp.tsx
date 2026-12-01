@@ -91,8 +91,10 @@ import {
 import { TimeTrackingService } from '../../services/timeTrackingService.js';
 import { getChangedLineIndexes } from '../../utils/planLineDiff.js';
 import { selectCompactPlanLines } from '../../utils/planChecklist.js';
-import { diffPromptConfigSyncFields, PROMPT_CONFIG_SYNC_FIELDS } from '../../utils/promptExternalSync.js';
-import { shouldApplyPromptAiEnrichmentState, shouldApplyPromptSaveResult } from '../../utils/promptSaveFeedback.js';
+import { diffPromptConfigSyncFields, diffPromptFormSyncFields, PROMPT_CONFIG_SYNC_FIELDS, type PromptFormSyncField } from '../../utils/promptExternalSync.js';
+import {
+  adoptCreatedPromptId, applyPromptFieldChanges, mergeEnrichedPrompt, shouldApplyPromptAiEnrichmentState, shouldApplyPromptSaveResult,
+} from '../../utils/promptSaveFeedback.js';
 import {
   PROMPT_CHAT_LAUNCH_PHASE_ORDER,
   resolvePromptChatContextAutoLoadDisplay,
@@ -1408,6 +1410,8 @@ export const EditorApp: React.FC = () => {
 
   // Auto-save refs
   const promptRef = useRef<Prompt>(prompt);
+  /** Пока пришло только имя папки, изменения по-прежнему относятся к исходному черновику. */
+  const folderOnlyUuidRef = useRef<string | null>(null);
   const isDirtyRef = useRef(false);
 
   useEffect(() => {
@@ -2781,7 +2785,8 @@ export const EditorApp: React.FC = () => {
         setIsSaving(true);
         setIsDirty(false);
         enqueueEditorViewStateSave({ prompt: promptToSave, reason: 'before-save:continue-open-chat' });
-        vscode.postMessage({ type: 'savePrompt', prompt: promptToSave, source: 'status-change' });
+        vscode.postMessage({ type: 'savePrompt', bootId: bootIdRef.current, prompt: promptToSave, source: 'status-change',
+          folderIdOnly: folderOnlyUuidRef.current === promptToSave.promptUuid });
       }
     }
 
@@ -3336,6 +3341,23 @@ export const EditorApp: React.FC = () => {
   }, []);
 
   const handleMessage = useCallback((msg: any) => {
+    /** Хост получает базу полей после их применения страницей, с сохранением порядка относительно следующего ввода. */
+    const acknowledgeFields = (next: Prompt, fields: PromptFormSyncField[]) => {
+      if (!fields.length) return;
+      vscode.postMessage({ type: 'promptExternalConfigApplied', bootId: bootIdRef.current, id: next.id, promptUuid: next.promptUuid,
+        fields: fields.map(field => ({ field, value: next[field] })) });
+    };
+    /** Форма получает имя папки сразу, даже если полный ответ относится к предыдущей ревизии. */
+    const acceptCreatedId = (id?: string, uuid?: string) => {
+      const draft = promptRef.current;
+      const adopted = adoptCreatedPromptId(draft, id, uuid);
+      if (adopted === draft) return;
+      folderOnlyUuidRef.current = adopted.promptUuid;
+      promptRef.current = adopted;
+      currentPromptIdRef.current = adopted.id;
+      hasBeenSavedRef.current = true;
+      setPrompt(prev => adoptCreatedPromptId(prev, id, uuid));
+    };
     switch (msg.type) {
       case 'promptLoading':
         {
@@ -3508,19 +3530,22 @@ export const EditorApp: React.FC = () => {
           const isNewPromptSaveResponse = currentPromptId === '__new__' && reason === 'save'
             && (incomingPromptUuid === '' || currentPromptUuid === '' || incomingPromptUuid === currentPromptUuid);
           const isRelatedToCurrentPrompt = isNewPromptSaveResponse || shouldApplyPromptSaveResult(
-            incomingPromptId, incomingPromptUuid, previousPromptId, currentPromptId, currentPromptUuid, activeSaveId,
+            incomingPromptId, incomingPromptUuid, previousPromptId, currentPromptId, currentPromptUuid, activeSaveId, msg.movedFromId,
+            reason === 'save' ? incomingRequestId : undefined, activeSaveRequestId,
           );
 
           if (!isOpenPayload && !isRelatedToCurrentPrompt) {
             break;
           }
 
-          if (autoSaveTimerRef.current) {
+          // Подтверждение записи сохраняет таймер автосохранения следующей правки.
+          if (autoSaveTimerRef.current && (isOpenPayload || userChangeCounterRef.current === saveStartCounterRef.current)) {
             window.clearTimeout(autoSaveTimerRef.current);
             autoSaveTimerRef.current = null;
           }
 
           if (isOpenPayload) {
+            folderOnlyUuidRef.current = null;
             if (incomingOpenRequestVersion > 0) {
               activePromptOpenRequestVersionRef.current = incomingOpenRequestVersion;
             }
@@ -3612,7 +3637,7 @@ export const EditorApp: React.FC = () => {
             hasBeenSavedRef.current = Boolean(msg.prompt.id);
             userChangeCounterRef.current = 0;
             saveStartCounterRef.current = 0;
-            setIsDirty(false);
+            setIsDirty(Boolean(msg.recoveredDraft));
             setIsLoaded(true);
             setIsSaving(false);
             activeSaveIdRef.current = null;
@@ -3632,6 +3657,7 @@ export const EditorApp: React.FC = () => {
           hasBeenSavedRef.current = Boolean(msg.prompt.id);
 
           if (reason === 'sync') {
+            acceptCreatedId(msg.prompt.id, msg.prompt.promptUuid);
             // Синхронизация привязки и времени не заменяет несохраненный текст или настройки выбранного чата.
             skipNextPromptConfigTrackingRef.current = true;
             setPrompt(prev => {
@@ -3668,7 +3694,9 @@ export const EditorApp: React.FC = () => {
             // Config-снимок может принести новую привязку, но не должен затереть локальный черновик текста.
             const hasLocalTextChanges = isDirtyRef.current
               || userChangeCounterRef.current !== saveStartCounterRef.current;
-            const externalPrompt = {
+            const externalPrompt = msg.externalConfigChanges ? applyPromptFieldChanges(
+              promptRef.current, msg.prompt, msg.externalConfigChanges,
+            ) : {
               ...promptRef.current,
               ...msg.prompt,
               ...(hasLocalTextChanges ? { content: promptRef.current.content } : {}),
@@ -3676,7 +3704,7 @@ export const EditorApp: React.FC = () => {
                 ? { report: promptRef.current.report }
                 : {}),
             };
-            const changedFields = diffPromptConfigSyncFields(promptRef.current, externalPrompt);
+            const changedFields = diffPromptFormSyncFields(promptRef.current, externalPrompt);
             promptConfigFieldChangedAtRef.current = clearPromptConfigFieldChangedAt(
               promptConfigFieldChangedAtRef.current,
               changedFields,
@@ -3684,6 +3712,7 @@ export const EditorApp: React.FC = () => {
             skipNextPromptConfigTrackingRef.current = true;
             promptRef.current = externalPrompt;
             setPrompt(externalPrompt);
+            acknowledgeFields(externalPrompt, changedFields);
             if (incomingPromptId !== currentPromptId && incomingPromptId !== '__new__') {
               currentPromptIdRef.current = incomingPromptId;
             }
@@ -3696,7 +3725,9 @@ export const EditorApp: React.FC = () => {
 
           if (reason === 'ai-enrichment') {
             // Background AI enrichment may also rename the prompt slug after the title changes.
-            const enrichedPrompt = {
+            const enrichedPrompt = msg.enrichmentChanges ? mergePromptChatBindings(
+              mergeEnrichedPrompt(promptRef.current, msg.prompt, msg.enrichmentChanges), msg.prompt,
+            ) : {
               ...mergePromptChatBindings(promptRef.current, msg.prompt),
               id: msg.prompt.id || promptRef.current.id,
               promptUuid: msg.prompt.promptUuid || promptRef.current.promptUuid,
@@ -3704,6 +3735,8 @@ export const EditorApp: React.FC = () => {
               description: msg.prompt.description || promptRef.current.description,
               updatedAt: msg.prompt.updatedAt || promptRef.current.updatedAt,
             };
+            const acceptedFields = diffPromptFormSyncFields(promptRef.current, enrichedPrompt);
+            acknowledgeFields(enrichedPrompt, acceptedFields);
             skipNextPromptConfigTrackingRef.current = true;
             promptRef.current = enrichedPrompt;
             setPrompt(enrichedPrompt);
@@ -3736,6 +3769,7 @@ export const EditorApp: React.FC = () => {
           });
           const shouldMergeAfterSave = reason === 'save'
             && (userChangedAfterSave || shouldPreserveLocalReportAfterSave);
+          const beforeSaveReply = promptRef.current;
           skipNextPromptConfigTrackingRef.current = true;
           if (shouldMergeAfterSave) {
             // User changed something after save started — merge only server-generated fields, keep user edits
@@ -3768,10 +3802,14 @@ export const EditorApp: React.FC = () => {
           } else {
             // Необязательные поля могут отсутствовать в частичном подтверждении сохранения.
             const savedPrompt = { ...promptRef.current, ...msg.prompt };
+            folderOnlyUuidRef.current = null;
             promptRef.current = savedPrompt;
             setPrompt(savedPrompt);
             localReportDirtyRef.current = false;
             setIsDirty(false);
+          }
+          if (reason === 'save') {
+            acknowledgeFields(promptRef.current, diffPromptFormSyncFields(beforeSaveReply, promptRef.current));
           }
           if (pendingReportOverrideRef.current !== null && (msg.prompt.report || '') === pendingReportOverrideRef.current) {
             logReportDebug('prompt.override-confirmed', {
@@ -3843,6 +3881,7 @@ export const EditorApp: React.FC = () => {
         }
         break;
       case 'promptSaved':
+        acceptCreatedId(msg.prompt?.id, msg.prompt?.promptUuid);
         if ((activeSaveRequestIdRef.current || '').trim()) {
           const incomingRequestId = (String(msg.requestId || '').trim() || '');
           if (incomingRequestId !== (activeSaveRequestIdRef.current || '').trim()) {
@@ -3856,6 +3895,8 @@ export const EditorApp: React.FC = () => {
           currentPromptIdRef.current,
           promptRef.current.promptUuid,
           activeSaveIdRef.current,
+          msg.movedFromId,
+          msg.requestId, activeSaveRequestIdRef.current,
         )) {
           break;
         }
@@ -3869,6 +3910,8 @@ export const EditorApp: React.FC = () => {
         break;
       case 'promptSaving':
         {
+          // Предыдущий запрос может подтвердить папку, пока поля формы принадлежат новому запросу.
+          if (!msg.saving && msg.createdPromptId) acceptCreatedId(msg.createdPromptId, msg.promptUuid);
           const activeSaveRequestId = (activeSaveRequestIdRef.current || '').trim();
           if (activeSaveRequestId) {
             const incomingRequestId = (String(msg.requestId || '').trim() || '');
@@ -3884,7 +3927,8 @@ export const EditorApp: React.FC = () => {
             break;
           }
           setIsSaving(Boolean(msg.saving));
-          if (!msg.saving) {
+          // Запись уже видна на диске, но подтверждение полей с этим requestId придёт отдельным сообщением.
+          if (!msg.saving && !msg.createdPromptId && !activeSaveRequestId) {
             activeSaveIdRef.current = null;
             activeSaveRequestIdRef.current = null;
             activeSaveClearedDirtyRef.current = false;
@@ -3950,6 +3994,8 @@ export const EditorApp: React.FC = () => {
         break;
       case 'reportContentUpdated':
         {
+        if ((msg.promptId && msg.promptId !== promptRef.current.id)
+          || (msg.promptUuid && msg.promptUuid !== promptRef.current.promptUuid)) { break; }
         const currentReport = promptRef.current.report || '';
         const incomingReport = typeof msg.report === 'string' ? msg.report : currentReport;
         if (pendingReportOverrideRef.current !== null && incomingReport !== pendingReportOverrideRef.current) {
@@ -3996,6 +4042,8 @@ export const EditorApp: React.FC = () => {
         });
         if (!hasLocalUnsavedReportChanges) {
           localReportDirtyRef.current = false;
+          promptRef.current = { ...promptRef.current, report: incomingReport };
+          if (msg.persisted) { acknowledgeFields(promptRef.current, ['report']); }
         }
         hasBeenSavedRef.current = true;
         scheduleProcessBodyScrollRestore('report-content-updated');
@@ -4266,7 +4314,8 @@ export const EditorApp: React.FC = () => {
             setIsSaving(true);
             setIsDirty(false);
             enqueueEditorViewStateSave({ prompt: updatedPrompt, reason: 'before-save:improved-prompt-autosave' });
-            vscode.postMessage({ type: 'savePrompt', prompt: updatedPrompt, source: 'autosave' });
+            vscode.postMessage({ type: 'savePrompt', bootId: bootIdRef.current, prompt: updatedPrompt, source: 'autosave',
+              folderIdOnly: folderOnlyUuidRef.current === updatedPrompt.promptUuid });
           } else {
             setIsDirty(true);
           }
@@ -4896,6 +4945,8 @@ export const EditorApp: React.FC = () => {
   useEffect(() => {
     vscode.postMessage({
       type: 'markDirty',
+      bootId: bootIdRef.current,
+      folderIdOnly: folderOnlyUuidRef.current === prompt.promptUuid,
       dirty: isDirty,
       prompt: isDirty ? prompt : undefined,
       promptId: currentPromptIdRef.current || '',
@@ -6131,6 +6182,8 @@ export const EditorApp: React.FC = () => {
     }
     vscode.postMessage({
       type: 'savePrompt',
+      bootId: bootIdRef.current,
+      folderIdOnly: folderOnlyUuidRef.current === updatedPrompt.promptUuid,
       prompt: updatedPrompt,
       source,
       requestId,

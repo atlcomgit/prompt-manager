@@ -1,153 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import Module from 'node:module';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const originalLoad = (Module as any)._load;
-const vscodeFsWritePaths: string[] = [];
-const vscodeFsStatPaths: string[] = [];
-const vscodeFsReadPaths: string[] = [];
-
-function createDisposable() {
-	return { dispose() { } };
-}
-
-function toFileType(entry: fs.Stats | fs.Dirent): number {
-	if (entry.isDirectory()) {
-		return 2;
-	}
-
-	return 1;
-}
-
-function createVsCodeMock() {
-	class EventEmitter<T> {
-		private readonly listeners: Array<(value: T) => void> = [];
-
-		public readonly event = (listener: (value: T) => void) => {
-			this.listeners.push(listener);
-			return createDisposable();
-		};
-
-		fire(value: T): void {
-			for (const listener of this.listeners) {
-				listener(value);
-			}
-		}
-
-		dispose(): void {
-			this.listeners.length = 0;
-		}
-	}
-
-	class RelativePattern {
-		constructor(
-			public readonly base: string,
-			public readonly pattern: string,
-		) { }
-	}
-
-	return {
-		EventEmitter,
-		FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
-		RelativePattern,
-		Uri: {
-			file: (value: string) => ({
-				fsPath: value,
-				toString: () => value,
-			}),
-			joinPath: (base: { fsPath?: string }, ...parts: string[]) => {
-				const fsPath = path.join(base.fsPath || '', ...parts);
-				return {
-					fsPath,
-					toString: () => fsPath,
-				};
-			},
-		},
-		workspace: {
-			fs: {
-				readFile: async (uri: { fsPath: string }) => {
-					vscodeFsReadPaths.push(uri.fsPath);
-					return fsp.readFile(uri.fsPath);
-				},
-				writeFile: async (uri: { fsPath: string }, data: Uint8Array) => {
-					vscodeFsWritePaths.push(uri.fsPath);
-					await fsp.mkdir(path.dirname(uri.fsPath), { recursive: true });
-					await fsp.writeFile(uri.fsPath, Buffer.from(data));
-				},
-				stat: async (uri: { fsPath: string }) => {
-					vscodeFsStatPaths.push(uri.fsPath);
-					const stat = await fsp.stat(uri.fsPath);
-					return {
-						type: toFileType(stat),
-						size: stat.size,
-						mtime: stat.mtimeMs,
-					};
-				},
-				createDirectory: async (uri: { fsPath: string }) => {
-					await fsp.mkdir(uri.fsPath, { recursive: true });
-				},
-				readDirectory: async (uri: { fsPath: string }) => {
-					const entries = await fsp.readdir(uri.fsPath, { withFileTypes: true });
-					return entries.map(entry => [entry.name, toFileType(entry)] as [string, number]);
-				},
-				delete: async (uri: { fsPath: string }, options?: { recursive?: boolean }) => {
-					await fsp.rm(uri.fsPath, {
-						recursive: options?.recursive === true,
-						force: true,
-					});
-				},
-				rename: async (
-					oldUri: { fsPath: string },
-					newUri: { fsPath: string },
-					options?: { overwrite?: boolean },
-				) => {
-					if (options?.overwrite === false) {
-						try {
-							await fsp.stat(newUri.fsPath);
-							throw new Error(`Target exists: ${newUri.fsPath}`);
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-								throw error;
-							}
-						}
-					}
-
-					await fsp.mkdir(path.dirname(newUri.fsPath), { recursive: true });
-					await fsp.rename(oldUri.fsPath, newUri.fsPath);
-				},
-			},
-			createFileSystemWatcher: () => ({
-				onDidCreate: () => createDisposable(),
-				onDidChange: () => createDisposable(),
-				onDidDelete: () => createDisposable(),
-				dispose() { },
-			}),
-		},
-		env: {
-			language: 'en',
-		},
-	};
-}
-
-async function importStorageService() {
-	(Module as any)._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
-		if (request === 'vscode') {
-			return createVsCodeMock();
-		}
-
-		return originalLoad.call(this, request, parent, isMain);
-	};
-
-	try {
-		return await import('../src/services/storageService.js');
-	} finally {
-		(Module as any)._load = originalLoad;
-	}
-}
+import { importStorageService, vscodeFsReadPaths, vscodeFsStatPaths, vscodeFsWritePaths } from './storageServiceFixture.js';
 
 function createTempWorkspace(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-manager-context-files-'));
@@ -656,11 +514,19 @@ async function createSharedStorageFixture(t: TestContext, ids = ['old-title']) {
 	for (const id of ids) { await seedPrompt(root, id, []); }
 	const local = new StorageService(root);
 	const remote = new StorageService(root);
+	// История и дневные счётчики должны завершиться до удаления общей тестовой папки.
+	const background: Array<() => Promise<void>> = [];
+	for (const service of [local, remote]) {
+		(service as any).scheduleBackgroundStorageTask = (task: () => Promise<void>) => background.push(task);
+	}
 	t.after(async () => {
-		local.dispose();
-		remote.dispose();
-		await Promise.all([(local as any).listCacheWriteQueue, (remote as any).listCacheWriteQueue]);
-		await fsp.rm(root, { recursive: true, force: true });
+		try {
+			for (const task of background) { await task(); }
+		} finally {
+			local.dispose(); remote.dispose();
+			await Promise.all([(local as any).listCacheWriteQueue, (remote as any).listCacheWriteQueue]);
+			await fsp.rm(root, { recursive: true, force: true });
+		}
 	});
 	await Promise.all([local.listPrompts(), remote.listPrompts()]);
 	const configUri = (id: string) => ({ fsPath: path.join(root, '.vscode', 'prompt-manager', id, 'config.json') });
@@ -689,6 +555,26 @@ test('stale saves after rename preserve the single completed prompt and a reused
 	assert.equal((await remote.getPrompt(finalId))?.report, 'final report');
 	const rows = await local.listPrompts({ forceRefresh: true });
 	assert.deepEqual(rows.filter(row => row.promptUuid === old.promptUuid).map(row => row.id), [finalId]);
+});
+
+/** Запоздавший снимок применяет выбранные поля к записи другого окна под блокировкой UUID. */
+test('form edits preserve a newer disk revision and reject a reused or archived directory', async t => {
+	const { local, remote } = await createSharedStorageFixture(t);
+	const first = (await local.getPrompt('old-title'))!;
+	const options = { previousId: first.id, existingPrompt: first, formEdits: { projects: ['api'] } };
+	await remote.savePrompt({ ...first, content: 'External text', notes: 'External note' });
+	await local.savePrompt({ ...first, projects: ['api'] }, options);
+	const stored = (await remote.getPrompt(first.id))!;
+	assert.equal(stored.content, 'External text');
+	assert.equal(stored.notes, 'External note');
+	assert.deepEqual(stored.projects, ['api']);
+	const archived = await remote.savePrompt({ ...stored, archived: true }, { previousId: first.id });
+	await assert.rejects(local.savePrompt(first, options), /Каталог промпта изменился/);
+	await remote.savePrompt({ ...archived, id: 'archived-final' }, { previousId: archived.id });
+	const replacement = await remote.savePrompt({ ...first, promptUuid: 'another-uuid', content: 'New occupant' });
+	assert.equal(replacement.id, first.id);
+	await assert.rejects(local.savePrompt(first, options), /Каталог промпта изменился/);
+	assert.equal((await remote.getPrompt(first.id))?.content, 'New occupant');
 });
 
 /** Два одновременных первых сохранения одного UUID с разными заголовками создают только одну задачу. */

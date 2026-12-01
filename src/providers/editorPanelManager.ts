@@ -122,15 +122,21 @@ import { getCodeMapSettings } from '../codemap/codeMapConfig.js';
 import { shouldIgnoreRealtimeRefreshPath } from '../codemap/codeMapRealtimeRefresh.js';
 import { fetchRemoteText } from '../utils/remoteText.js';
 import {
+	applyPromptConfigSnapshotToPrompt,
+	diffPromptFormSyncFields,
 	mergePromptExternalConfig,
 	PROMPT_CONFIG_SYNC_FIELDS,
 	type PromptConfigFieldChangedAt,
 	type PromptConfigSyncField,
+	PROMPT_FORM_SYNC_FIELDS,
+	type PromptFormSyncField,
 } from '../utils/promptExternalSync.js';
 import { buildPromptDashboardFileDiffTitle } from '../utils/promptDashboard.js';
 import { DASHBOARD_QUICK_COMMAND_REPLY_TIMEOUT_MS, DASHBOARD_QUICK_COMMAND_TIMEOUT_MS, EDITOR_WEBVIEW_ASSET_VERSION } from '../constants/webview.js';
 import {
 	buildReservedArchiveRenameNotice,
+	mergeEnrichedPrompt,
+	type PromptFieldChange,
 	shouldApplySavedPromptToPanel,
 	shouldNotifyReservedArchiveRename,
 } from '../utils/promptSaveFeedback.js';
@@ -380,7 +386,12 @@ interface GitOverlaySession {
 /** Снимок формы до подстановки серверных полей, переименования и сохранения. */
 interface EditorFormSave {
 	readonly panelKey: string;
+	readonly owner: Prompt;
 	readonly snapshot: Prompt;
+	readonly folderIdOnly?: boolean;
+	readonly observed?: ObservedEditorFields;
+	/** База локальной правки отчёта меняется только после подтверждённой записи предыдущего снимка. */
+	reportBase: string;
 	/** Смена статуса переносит только выбранный статус и внесённые в форме правки. */
 	readonly statusEdits?: Partial<Prompt>;
 }
@@ -388,7 +399,20 @@ interface EditorFormSave {
 /** Ожидающие сохранения формы следуют за уже записанными изменениями при переименовании. */
 interface QueuedEditorSave extends EditorFormSave {
 	base: Prompt;
+	baseRevision: number;
 	movedTo?: Prompt;
+}
+
+/** Для прежнего имени храним версию полей, которую ещё может прислать эта страница редактора. */
+interface PendingEditorFolders {
+	saved: Prompt;
+	sources: Map<string, { base: Prompt; revision: number; previousAutoTitle?: string }>;
+}
+
+/** Версии и значения только показанных странице внешних полей; снимок одного запроса больше не меняется. */
+interface ObservedEditorFields {
+	revision: number;
+	fields: Map<PromptFormSyncField, { revision: number; value: Prompt[PromptFormSyncField]; formValue: Prompt[PromptFormSyncField] }>;
 }
 
 /** Координирует редактор промпта, запуск чатов и связанные операции VS Code. */
@@ -434,8 +458,8 @@ export class EditorPanelManager {
 	private panelBasePrompts = new Map<string, Prompt>();
 	private panelPromptRefs = new Map<string, Prompt>();
 	private silentClosePanels = new Set<vscode.WebviewPanel>();
-	private pendingRestorePrompt: Prompt | null = null;
-	private pendingRestoreIsDirty = false;
+	/** Копии после полного отказа восстановления живут до записи соответствующей формы. */
+	private readonly recoveryDrafts = new Map<string, { draft: Prompt; base: Prompt | null; owner?: Prompt }>();
 	private readonly hooksOutput = getPromptManagerOutputChannel();
 	/** После первого запуска в браузере панель Codex считается загруженной до конца сеанса расширения. */
 	private codexWebPanelLoaded = false;
@@ -496,6 +520,8 @@ export class EditorPanelManager {
 	/** Debounces global activity reads triggered by consecutive daily time writes. */
 	private promptDashboardActivityRefreshTimer: NodeJS.Timeout | null = null;
 	private openPromptQueue: Promise<void> | null = null;
+	/** Новая форма дожидается сохранения и очистки закрываемой панели. */
+	private pendingEditorClose: Promise<void> | null = null;
 	private pendingOpenPromptTarget: PromptOpenTarget | null = null;
 	private openPromptRequestVersion = 0;
 	private pendingPromptSaveByPanelKey = new Map<string, Promise<void>>();
@@ -525,6 +551,12 @@ export class EditorPanelManager {
 	/** Очередь ожидающих сохранений по составному ключу (uuid::id). Хранит снимок и промис завершения. */
 	private pendingSaveQueue = new Map<string, PendingSaveEntry>();
 	private readonly queuedEditorSaves = new Set<QueuedEditorSave>();
+	/** Только выполненные этим хостом переносы остаются доступны исходной форме до подтверждения папки. */
+	private readonly pendingEditorFolders = new WeakMap<Prompt, PendingEditorFolders>();
+	private readonly observedEditorFields = new WeakMap<Prompt, ObservedEditorFields>();
+	/** Только последнее чтение config.json может обновить исходную форму. */
+	private readonly externalConfigReads = new WeakMap<Prompt, symbol>();
+	private readonly localReportEdits = new WeakMap<Prompt, { base: string; value: string }>();
 	private isShuttingDown = false;
 	/** Stable keys промптов, для которых уже запущено фоновое AI-обогащение (дедупликация) */
 	private pendingEnrichmentPromptKeys = new Set<string>();
@@ -1918,8 +1950,13 @@ export class EditorPanelManager {
 			return;
 		}
 
+		const read = Symbol();
+		this.externalConfigReads.set(currentPrompt, read);
+		const isCurrent = () => this.externalConfigReads.get(currentPrompt) === read
+			&& this.panelPromptRefs.get(panelKey) === currentPrompt && currentPrompt.id === change.id
+			&& this.resolveOpenEditorPanel(panelKey) === panel;
 		const promptFromStorage = await this.storageService.getPrompt(change.id);
-		if (!promptFromStorage) {
+		if (!isCurrent() || !promptFromStorage || currentPrompt.promptUuid !== promptFromStorage.promptUuid) {
 			return;
 		}
 
@@ -1928,22 +1965,28 @@ export class EditorPanelManager {
 		const currentSnapshot = latestSnapshot
 			? JSON.parse(JSON.stringify(latestSnapshot)) as Prompt
 			: JSON.parse(JSON.stringify(currentPrompt)) as Prompt;
-		const { mergedPrompt, hasChanges, preservedLocalFields } = mergePromptExternalConfig(
+		const base = this.panelBasePrompts.get(panelKey) || currentPrompt;
+		const { mergedPrompt, hasChanges, appliedExternalFields, preservedLocalFields } = mergePromptExternalConfig(
 			currentSnapshot,
 			promptFromStorage,
 			this.getPanelPromptConfigFieldChangedAt(panelKey),
 			change.externalChangedAt,
+			base,
 		);
 
-		if (!hasChanges) {
-			this.panelBasePrompts.set(panelKey, JSON.parse(JSON.stringify(promptFromStorage)));
-			return;
+		// Событие config.json обновляет только конфигурацию. Текст и отчёт в форме имеют прежнюю базу сравнения.
+		const configBase = applyPromptConfigSnapshotToPrompt(base, promptFromStorage);
+		// До подтверждения страницы её следующий запрос по-прежнему сравнивается с показанными ей значениями.
+		this.retainFormBaseline(currentPrompt, base, configBase);
+		this.panelBasePrompts.set(panelKey, configBase);
+		const pending = this.pendingEditorFolders.get(currentPrompt);
+		if (pending?.saved.id === change.id && pending.saved.promptUuid === promptFromStorage.promptUuid) {
+			pending.saved = applyPromptConfigSnapshotToPrompt(pending.saved, promptFromStorage);
 		}
+		if (!hasChanges) { return; }
 
 		Object.assign(currentPrompt, mergedPrompt);
 		this.setPanelPromptRef(panelKey, currentPrompt);
-		await this.syncTrackedPromptFilesForPanel(panelKey, currentPrompt);
-		this.panelBasePrompts.set(panelKey, JSON.parse(JSON.stringify(promptFromStorage)));
 		if (isDirty) {
 			this.panelLatestPromptSnapshots.set(panelKey, JSON.parse(JSON.stringify(mergedPrompt)));
 			this.retainPanelPromptConfigFieldChangedAt(panelKey, preservedLocalFields);
@@ -1952,17 +1995,19 @@ export class EditorPanelManager {
 			this.setPanelPromptConfigFieldChangedAt(panelKey, null);
 		}
 
-		await this.syncPersistedActivePromptState(currentPrompt);
 		this.updatePromptPanelTitle(panel, currentPrompt, {
 			dirty: isDirty,
 			isRu: vscode.env.language.startsWith('ru'),
 		});
 		void panel.webview.postMessage({
 			type: 'prompt',
-			prompt: currentPrompt,
+			prompt: mergedPrompt,
 			reason: 'external-config',
+			externalConfigChanges: appliedExternalFields.map(field => ({ field, before: currentSnapshot[field] })),
 		} satisfies ExtensionToWebviewMessage);
-		void this.syncAgentProgressForPanel(panelKey);
+		// Снимок и его база публикуются до ожидания. Последующие сообщения формы уже имеют приоритет.
+		await this.syncTrackedPromptFilesForPanel(panelKey, currentPrompt);
+		if (isCurrent()) { void this.syncAgentProgressForPanel(panelKey); }
 	}
 
 	private async runConfiguredHooks(
@@ -4958,18 +5003,65 @@ export class EditorPanelManager {
 		form?: EditorFormSave,
 	): Promise<Prompt> {
 		const saved = await this.storageService.savePrompt(prompt, { ...options, previousId: sourceId });
+		if (form && this.panelPromptRefs.get(form.panelKey) === form.owner) {
+			this.confirmReportEdit(form.owner, form.reportBase, form.snapshot.report, saved.report);
+			const recoveryKey = this.getRecoveryKey(form.owner);
+			if (recoveryKey) { this.recoveryDrafts.delete(recoveryKey); }
+			const revision = form.observed?.revision || 0;
+			this.rememberEditorFolder(form.owner, sourceId || '', form.snapshot, saved, false, form.folderIdOnly, revision);
+			this.retainFormBaseline(form.owner, form.snapshot, saved, revision);
+		}
 		for (const queued of this.queuedEditorSaves) {
 			const from = queued.movedTo || queued.snapshot;
 			if (from.id !== (sourceId || '') || from.promptUuid !== saved.promptUuid) { continue; }
+			if (form?.owner === queued.owner && form.reportBase !== saved.report && form.snapshot.report === saved.report
+				&& queued.reportBase === form.reportBase && (!queued.statusEdits || queued.snapshot.report !== queued.reportBase)) {
+				queued.reportBase = saved.report;
+			}
 			if (form?.panelKey === queued.panelKey && !queued.statusEdits) {
 				// Возврат к исходному тексту виден при сравнении с предыдущим успешно принятым снимком.
 				queued.base = form.statusEdits ? { ...queued.base, ...form.statusEdits } : form.snapshot;
+				if (!form.statusEdits) { queued.baseRevision = form.observed?.revision || 0; }
 			}
 			if (queued.movedTo || saved.id !== from.id) {
 				queued.movedTo = structuredClone(saved);
 			}
 		}
 		return saved;
+	}
+
+	/** Смена папки сохраняет основание незаписанного отчёта. Успешная запись позволяет продолжить ввод от новой версии. */
+	private confirmReportEdit(owner: Prompt, base: string, submitted: string, saved: string): void {
+		const edit = this.localReportEdits.get(owner);
+		if (!edit || edit.base !== base || submitted !== saved) { return; }
+		if (edit.value === saved) { this.localReportEdits.delete(owner); }
+		else { this.localReportEdits.set(owner, { base: saved, value: edit.value }); }
+	}
+
+	/** Фиксирует версию отчёта, с которой начался редактируемый пользователем текст. */
+	private recordReportEdit(owner: Prompt, base: string, value: string): string {
+		const previous = this.localReportEdits.get(owner);
+		const start = previous?.base ?? base;
+		if (previous || value !== start) { this.localReportEdits.set(owner, { base: start, value }); }
+		return start;
+	}
+
+	/** До подтверждения доставки база формы сохраняет значения, которые были доступны пользователю. */
+	private retainFormBaseline(owner: Prompt, visible: Prompt, saved: Prompt, submittedRevision?: number): void {
+		const observed = this.observedEditorFields.get(owner);
+		const changed = diffPromptFormSyncFields(visible, saved);
+		if (!changed.length && (!observed || submittedRevision === undefined)) { return; }
+		const revision = observed?.revision || 0;
+		const fields = new Map(observed?.fields);
+		for (const field of changed) {
+			if (!fields.has(field)) { fields.set(field, { revision, value: visible[field], formValue: visible[field] }); }
+		}
+		if (submittedRevision !== undefined) {
+			for (const [key, entry] of fields) {
+				if (entry.revision <= submittedRevision) { fields.set(key, { ...entry, formValue: visible[key] }); }
+			}
+		}
+		this.observedEditorFields.set(owner, { revision, fields });
 	}
 
 	/** Находит правки формы, включая очистку необязательных полей. Проверка в editorPanelManager.test.ts. */
@@ -4980,9 +5072,67 @@ export class EditorPanelManager {
 	}
 
 	/** Объединяет правки формы с последней успешной записью после переноса папки. */
-	private rebaseQueuedEditorSave(queued: QueuedEditorSave, saved: Prompt): Prompt {
-		const edits = queued.statusEdits ?? this.getEditorFormEdits(queued.base, queued.snapshot);
+	private rebaseEditorForm(base: Prompt, snapshot: Prompt, saved: Prompt, statusEdits?: Partial<Prompt>): Prompt {
+		const edits = statusEdits ?? this.getEditorFormEdits(base, snapshot);
 		return { ...saved, ...edits, id: saved.id, promptUuid: saved.promptUuid, updatedAt: saved.updatedAt };
+	}
+
+	/** Запоминает фактически завершённый перенос. Пустое имя обозначает исходный черновик. */
+	private rememberEditorFolder(owner: Prompt, sourceId: string, base: Prompt, saved: Prompt, generatedTitle = false, folderIdOnly = false, revision = 0): void {
+		if (owner.promptUuid !== saved.promptUuid || base.promptUuid !== saved.promptUuid
+			|| (owner.id !== sourceId && owner.id !== saved.id)) { return; }
+		let pending = this.pendingEditorFolders.get(owner);
+		if (!pending) {
+			if (sourceId === saved.id) { return; }
+			pending = { saved, sources: new Map() };
+			this.pendingEditorFolders.set(owner, pending);
+		} else if (pending.saved.id !== sourceId) { return; }
+		if (sourceId !== saved.id) {
+			pending.sources.set(sourceId, { base, revision, previousAutoTitle: generatedTitle ? base.title : undefined });
+		}
+		const source = pending.sources.get(folderIdOnly ? '' : base.id);
+		if (source && !generatedTitle) {
+			source.base = base;
+			source.revision = revision;
+			if (base.title && base.title !== source.previousAutoTitle) { delete source.previousAutoTitle; }
+		}
+		pending.sources.delete(saved.id);
+		pending.saved = saved;
+	}
+
+	/** Перенаправляет сообщения только своей формы и только по записанной цепочке локальных переименований. */
+	private matchPendingEditorFolder(owner: Prompt, incoming: Prompt | undefined, panelKey: string, bootId?: string, folderIdOnly = false) {
+		const pending = this.pendingEditorFolders.get(owner);
+		if (!pending || !incoming || incoming.promptUuid !== pending.saved.promptUuid) { return undefined; }
+		const samePage = Boolean(bootId && bootId === this.panelBootIds.get(panelKey));
+		if (bootId && !samePage) { return undefined; }
+		if (incoming.id === pending.saved.id && !folderIdOnly) {
+			this.pendingEditorFolders.delete(owner);
+			return undefined;
+		}
+		if ((incoming.id && !samePage) || (owner.id !== pending.saved.id && !pending.sources.has(owner.id))) { return undefined; }
+		return this.resolvePendingFolderFields(pending, incoming, folderIdOnly, this.observedEditorFields.get(owner));
+	}
+
+	/** Включает в основу только внешние значения, доставленные до данного сообщения формы. */
+	private withObservedFields(base: Prompt, revision: number | undefined, observed?: ObservedEditorFields): Prompt {
+		if (!observed || (revision !== undefined && observed.revision <= revision)) { return base; }
+		const changes = [...observed.fields].filter(([, entry]) => revision === undefined || entry.revision > revision);
+		return { ...base, ...Object.fromEntries(changes.map(([field, entry]) => [field, revision === undefined ? entry.formValue : entry.value])) };
+	}
+
+	/** Сопоставляет основу полей с уже записанным переносом, не подтверждая получение данных страницей. */
+	private resolvePendingFolderFields(pending: PendingEditorFolders, incoming: Prompt, folderIdOnly = false, observed?: ObservedEditorFields) {
+		const origin = pending.sources.get(incoming.id);
+		if (incoming.promptUuid !== pending.saved.promptUuid || (!origin && incoming.id !== pending.saved.id)) { return undefined; }
+		const source = folderIdOnly ? pending.sources.get('') || origin : origin;
+		if (!source) { return undefined; }
+		// Раннее подтверждение передаёт только ID. Заголовок автоматически заполнит последующий ответ.
+		const autoTitle = origin?.previousAutoTitle ?? source.previousAutoTitle;
+		const keepAutoTitle = autoTitle !== undefined && (!incoming.title || incoming.title === autoTitle);
+		const visible = this.withObservedFields(source.base, source.revision, observed);
+		const base = keepAutoTitle ? { ...visible, title: incoming.title } : visible;
+		return { base, saved: pending.saved, keepAutoTitle };
 	}
 
 	/** Для записи исходным остаётся id приславшей снимок формы, даже после смены открытого промпта. */
@@ -4999,17 +5149,6 @@ export class EditorPanelManager {
 			throw new Error('Каталог промпта изменился. Откройте актуальную версию перед сохранением.');
 		}
 		return source;
-	}
-
-	private mergeExternalReportIfUnchanged(snapshot: Prompt, persistedPrompt: Prompt | null, basePrompt: Prompt | null): void {
-		if (!persistedPrompt || !basePrompt) {
-			return;
-		}
-
-		const baseReport = basePrompt.report || '';
-		if (snapshot.report === baseReport && persistedPrompt.report !== baseReport) {
-			snapshot.report = persistedPrompt.report;
-		}
 	}
 
 	private async refreshReportBindingFromDisk(panelKey: string): Promise<ReportBindingSnapshot | null> {
@@ -5062,6 +5201,7 @@ export class EditorPanelManager {
 		promptToSave: Prompt,
 		baseSnapshot: Prompt | null,
 		preloadedBindingState?: ReportBindingSnapshot | null,
+		edit?: { base: string; value: string },
 	): Promise<void> {
 		if (!panelKey || !baseSnapshot || !promptToSave.id) {
 			return;
@@ -5074,8 +5214,8 @@ export class EditorPanelManager {
 			return;
 		}
 
-		const baseReport = baseSnapshot.report || '';
-		const localReport = promptToSave.report || '';
+		const baseReport = edit?.base ?? (baseSnapshot.report || '');
+		const localReport = edit?.value ?? (promptToSave.report || '');
 		const externalReport = bindingState.content || '';
 		const localChanged = localReport !== baseReport;
 		const externalChanged = externalReport !== baseReport;
@@ -5150,17 +5290,19 @@ export class EditorPanelManager {
 		await pendingTask.catch(() => null);
 	}
 
-	private async persistPromptSnapshotForSwitch(snapshot: Prompt, baseSnapshot?: Prompt | null, panelKey?: string): Promise<Prompt | null> {
-		const promptToSave: Prompt = JSON.parse(JSON.stringify(snapshot));
+	private async persistEditorSnapshot(
+		snapshot: Prompt, baseSnapshot?: Prompt | null, panelKey?: string, reason: 'switch' | 'close' = 'switch',
+	): Promise<Prompt | null> {
+		let promptToSave: Prompt = structuredClone(snapshot);
 		const saveStateId = (promptToSave.id || '__new__').trim() || '__new__';
-		const previousPromptId = (promptToSave.id || '').trim() || undefined;
+		const owner = panelKey ? this.panelPromptRefs.get(panelKey) : undefined;
+		const reportEdit = owner && this.localReportEdits.get(owner)
+			|| (baseSnapshot ? { base: baseSnapshot.report || '', value: snapshot.report || '' } : undefined);
 		if (!promptToSave.id && !this.hasPromptDataWithoutId(promptToSave)) {
 			return null;
 		}
 
 		await this.awaitPendingReportPersist(promptToSave.id);
-		const aiEnrichmentPlan = this.resolvePromptAiEnrichmentPlan(promptToSave, baseSnapshot || snapshot);
-		this.applyPromptFallbacksForPendingAiEnrichment(promptToSave, aiEnrichmentPlan);
 
 		/** Регистрируем снимок в очереди сохранений для доступа из openPromptInternal */
 		const operationId = crypto.randomUUID();
@@ -5179,15 +5321,34 @@ export class EditorPanelManager {
 		const switchSaveTask = this.enqueuePromptSaveOperation(promptToSave, async () => {
 			this._onDidSaveStateChange.fire({ id: saveStateId, promptUuid: promptToSave.promptUuid, saving: true });
 			try {
-				const renameFromId = await this.ensurePromptIdMatchesTitle(promptToSave, previousPromptId);
-				await this.guardReportOverwriteBeforeSave(panelKey, promptToSave, baseSnapshot || null);
-
-				const existingPrompt = await this.storageService.getPrompt(renameFromId || promptToSave.id);
-				this.mergePersistedPromptStateBeforeSave(promptToSave, existingPrompt, baseSnapshot || null);
+				// Разницу формы накладываем на актуальное содержимое именно её исходной папки.
+				const pending = owner && this.pendingEditorFolders.get(owner);
+				const moved = pending && pending.saved.id !== snapshot.id ? this.resolvePendingFolderFields(pending, snapshot) : undefined;
+				if (moved) {
+					promptToSave = this.rebaseEditorForm(moved.base, snapshot, moved.saved);
+				}
+				const base = moved?.saved || baseSnapshot;
+				const previousPromptId = promptToSave.id || undefined;
+				const existingPrompt = previousPromptId ? await this.storageService.getPrompt(previousPromptId) : null;
+				const canRebase = existingPrompt && base && base.id === previousPromptId && base.promptUuid === snapshot.promptUuid;
+				if (canRebase) {
+					if (existingPrompt.promptUuid !== snapshot.promptUuid || Boolean(existingPrompt.archived) !== Boolean(snapshot.archived)) {
+						throw new Error('Каталог промпта изменился. Откройте актуальную версию перед сохранением.');
+					}
+					promptToSave = this.rebaseEditorForm(base, promptToSave, existingPrompt);
+				}
+				const aiEnrichmentPlan = this.resolvePromptAiEnrichmentPlan(promptToSave, base || snapshot);
+				this.applyPromptFallbacksForPendingAiEnrichment(promptToSave, aiEnrichmentPlan);
+				await this.ensurePromptIdMatchesTitle(promptToSave, previousPromptId);
+				await this.guardReportOverwriteBeforeSave(panelKey, promptToSave, base || null, undefined, reportEdit);
+				this.mergePersistedPromptStateBeforeSave(promptToSave, existingPrompt, base || null);
 
 				const savedPrompt = await this.saveEditorPrompt(promptToSave, previousPromptId, {
-					historyReason: 'switch', forceHistory: true,
+					historyReason: reason === 'close' ? 'system' : 'switch', forceHistory: reason === 'switch',
+					formEdits: canRebase ? this.getEditorFormEdits(existingPrompt, promptToSave) : undefined,
+					reportEdit: previousPromptId ? reportEdit : undefined,
 				});
+				if (owner && reportEdit) { this.confirmReportEdit(owner, reportEdit.base, reportEdit.value, savedPrompt.report); }
 
 				/** Обновляем ключ очереди если id изменился (переименование) и резолвим промис */
 				const updatedSwitchKey = buildSaveQueueKey(savedPrompt.promptUuid, savedPrompt.id);
@@ -7871,6 +8032,7 @@ export class EditorPanelManager {
 					return null;
 				}
 
+				const beforeEnrichment = { ...currentPrompt };
 				let updated = false;
 
 				// Обновляем title только если он ещё fallback (пользователь не менял вручную)
@@ -7911,15 +8073,37 @@ export class EditorPanelManager {
 				}
 
 				// Сохраняем обновлённый промпт на диск (без истории — это просто обогащение)
-				const enriched = await this.saveEditorPrompt(currentPrompt, sourceId, { skipHistory: true });
+				const enriched = await this.saveEditorPrompt(currentPrompt, sourceId, {
+					skipHistory: true, formEdits: this.getEditorFormEdits(beforeEnrichment, currentPrompt),
+				});
 				if (this.isShuttingDown) {
 					return null;
 				}
+				const owner = this.panelPromptRefs.get(panelKey);
+				let enrichmentChanges: PromptFieldChange[] | undefined;
+				if (owner && owner.id === sourceId && owner.promptUuid === enriched.promptUuid) {
+					// Независимые поля сравниваются с версией формы до переноса, включая правки другого окна.
+					const previous = this.pendingEditorFolders.get(owner)?.saved || this.panelBasePrompts.get(panelKey);
+					const base = previous?.id === sourceId && previous.promptUuid === enriched.promptUuid ? previous : beforeEnrichment;
+					const changed = this.getEditorFormEdits(enriched, base);
+					enrichmentChanges = (Object.keys(changed) as Array<keyof Prompt>).map(field => ({ field, before: base[field] }));
+					if (base.report !== enriched.report && !this.localReportEdits.has(owner)) {
+						// Перенос каталога ещё не означает, что страница приняла внешний отчёт.
+						const value = this.panelLatestPromptSnapshots.get(panelKey)?.report ?? base.report;
+						this.localReportEdits.set(owner, { base: base.report, value });
+					}
+					this.retainFormBaseline(owner, base, enriched);
+					this.rememberEditorFolder(owner, sourceId, base, enriched, true);
+					const dirty = this.panelLatestPromptSnapshots.get(panelKey);
+					if (dirty && dirty.id === sourceId && dirty.promptUuid === enriched.promptUuid) {
+						this.panelLatestPromptSnapshots.set(panelKey, mergeEnrichedPrompt(dirty, enriched, enrichmentChanges));
+					}
+				}
 
-				return { enriched, renameFromId };
+				return { enriched, renameFromId, enrichmentChanges };
 			});
 			if (!enrichmentResult) { return; }
-			const { enriched, renameFromId } = enrichmentResult;
+			const { enriched, renameFromId, enrichmentChanges } = enrichmentResult;
 
 			// Обновляем UI в webview
 			const activePrompt = this.panelPromptRefs.get(panelKey);
@@ -7948,6 +8132,7 @@ export class EditorPanelManager {
 					prompt: enriched,
 					reason: 'ai-enrichment',
 					previousId: renameFromId,
+					enrichmentChanges,
 				});
 				void this.postMessageToCurrentPanel(panelKey, {
 					type: 'promptSaved',
@@ -8144,10 +8329,10 @@ export class EditorPanelManager {
 	}
 
 	private async syncPromptReportFromDocument(document: vscode.TextDocument): Promise<void> {
-		await this.syncPromptReportFromFileUri(document.uri, document.getText());
+		await this.syncPromptReportFromFileUri(document.uri, document.getText(), !document.isDirty);
 	}
 
-	private async syncPromptReportFromFileUri(uri: vscode.Uri, reportOverride?: string): Promise<void> {
+	private async syncPromptReportFromFileUri(uri: vscode.Uri, reportOverride?: string, persisted = true): Promise<void> {
 		const uriKey = uri.toString();
 		const panelKey = this.panelKeyByReportEditorUri.get(uriKey);
 		if (!panelKey) {
@@ -8165,11 +8350,13 @@ export class EditorPanelManager {
 			const openDocument = vscode.workspace.textDocuments.find(document => document.uri.toString() === uriKey);
 			if (openDocument) {
 				report = openDocument.getText();
+				persisted = !openDocument.isDirty;
 			} else {
 				try {
 					const fileBytes = await vscode.workspace.fs.readFile(uri);
 					report = Buffer.from(fileBytes).toString('utf-8');
 				} catch {
+					persisted = false;
 					report = '';
 				}
 			}
@@ -8186,6 +8373,11 @@ export class EditorPanelManager {
 			localReport: latestSnapshot?.report ?? promptRef?.report ?? '',
 		});
 		if (syncDecision === 'skip-same-content') {
+			// При сохранении документа показанный ранее черновик становится подтверждённой версией на диске.
+			if (persisted && reportOverride !== undefined && promptRef) {
+				void openPanels.get(panelKey)?.webview.postMessage({ type: 'reportContentUpdated', report, persisted,
+					promptId: promptRef.id, promptUuid: promptRef.promptUuid } satisfies ExtensionToWebviewMessage);
+			}
 			this.logReportDebug('syncPromptReportFromFileUri.skip.sameContent', {
 				panelKey,
 				uri: uri.fsPath,
@@ -8225,6 +8417,9 @@ export class EditorPanelManager {
 			incomingPreview: this.reportDebugPreview(report),
 		});
 
+		if (persisted && promptRef && basePrompt) {
+			this.retainFormBaseline(promptRef, basePrompt, { ...basePrompt, report });
+		}
 		if (promptRef && promptRef.report !== report) {
 			promptRef.report = report;
 		}
@@ -8242,6 +8437,7 @@ export class EditorPanelManager {
 			void panel.webview.postMessage({
 				type: 'reportContentUpdated',
 				report,
+				persisted, promptId: promptRef?.id, promptUuid: promptRef?.promptUuid,
 			} satisfies ExtensionToWebviewMessage);
 		}
 
@@ -8279,6 +8475,7 @@ export class EditorPanelManager {
 			return;
 		}
 
+		if (basePrompt) { this.retainFormBaseline(promptRef, basePrompt, { ...basePrompt, report: persistedPrompt.report }); }
 		promptRef.report = persistedPrompt.report;
 		promptRef.timeSpentWriting = Math.max(promptRef.timeSpentWriting || 0, persistedPrompt.timeSpentWriting || 0);
 		promptRef.timeSpentOnTask = Math.max(promptRef.timeSpentOnTask || 0, persistedPrompt.timeSpentOnTask || 0);
@@ -8302,6 +8499,7 @@ export class EditorPanelManager {
 		void panel.webview.postMessage({
 			type: 'reportContentUpdated',
 			report: persistedPrompt.report,
+			persisted: true, promptId: persistedPrompt.id, promptUuid: persistedPrompt.promptUuid,
 			timeSpentWriting: persistedPrompt.timeSpentWriting,
 			timeSpentOnTask: persistedPrompt.timeSpentOnTask,
 			updatedAt: persistedPrompt.updatedAt,
@@ -8457,6 +8655,7 @@ export class EditorPanelManager {
 			postMessage({
 				type: 'reportContentUpdated',
 				report: latestStoredPrompt.report,
+				persisted: true, promptId: latestStoredPrompt.id, promptUuid: latestStoredPrompt.promptUuid,
 				timeSpentWriting: latestStoredPrompt.timeSpentWriting,
 				timeSpentOnTask: latestStoredPrompt.timeSpentOnTask,
 				updatedAt: latestStoredPrompt.updatedAt,
@@ -8710,6 +8909,7 @@ export class EditorPanelManager {
 							postMessage({
 								type: 'reportContentUpdated',
 								report: currentPrompt.report,
+								persisted: true, promptId: saved.id, promptUuid: saved.promptUuid,
 								timeSpentWriting: saved.timeSpentWriting,
 								timeSpentOnTask: saved.timeSpentOnTask,
 								updatedAt: saved.updatedAt,
@@ -8760,6 +8960,7 @@ export class EditorPanelManager {
 							postMessage({
 								type: 'reportContentUpdated',
 								report: storedPrompt.report,
+								persisted: true, promptId: saved.id, promptUuid: saved.promptUuid,
 								timeSpentWriting: saved.timeSpentWriting,
 								timeSpentOnTask: saved.timeSpentOnTask,
 								updatedAt: saved.updatedAt,
@@ -9064,6 +9265,11 @@ export class EditorPanelManager {
 			promptMessage.promptDashboardLayouts = promptDashboardLayouts;
 		}
 		this.panelBootIds.set(panelKey, bootId);
+		const previousForm = this.panelPromptRefs.get(panelKey);
+		if (previousForm) {
+			this.pendingEditorFolders.delete(previousForm);
+			this.observedEditorFields.delete(previousForm);
+		}
 		this.pendingReadyPromptMessages.set(panelKey, promptMessage);
 		panel.webview.html = getWebviewHtml(
 			panel.webview,
@@ -9231,6 +9437,7 @@ export class EditorPanelManager {
 		options: {
 			reason?: 'open' | 'save' | 'sync' | 'ai-enrichment' | 'external-config';
 			previousId?: string;
+			movedFromId?: string;
 			requestId?: string;
 			openRequestVersion?: number;
 			editorViewState?: EditorPromptViewState;
@@ -9239,10 +9446,14 @@ export class EditorPanelManager {
 		const pendingAiEnrichment = this.getPendingPromptAiEnrichmentState(prompt);
 		const promptDashboardCollapsedSections = this.getPromptDashboardCollapsedSections();
 		const promptDashboardSectionOrder = this.getPromptDashboardSectionOrder();
+		const owner = this.panelPromptRefs.get(SINGLE_EDITOR_PANEL_KEY);
+		const recovered = options.reason === 'open' && owner?.id === prompt.id
+			&& owner.promptUuid === prompt.promptUuid && this.getRecoveryKey(owner);
 
 		return {
 			type: 'prompt',
 			prompt,
+			...(recovered ? { recoveredDraft: true } : {}),
 			editorLayout: this.stateService.getPromptEditorLayout(),
 			...options,
 			promptDashboardCollapsedSections,
@@ -9508,6 +9719,156 @@ export class EditorPanelManager {
 		};
 	}
 
+	/** Записывает последние локальные правки до очистки формы и отслеживаемых файлов. */
+	private async closePromptEditorPanel(panelKey: string, panel: vscode.WebviewPanel, isRu: boolean): Promise<void> {
+		const linkedKeys = [...openPanels.entries()].filter(([, p]) => p === panel).map(([key]) => key);
+		const disposedCurrentEditorPanel = linkedKeys.includes(SINGLE_EDITOR_PANEL_KEY);
+		const silent = this.silentClosePanels.delete(panel);
+		if (!linkedKeys.length) { return; }
+		this.clearPromptDashboardReactiveRefreshTimer(panelKey, true);
+		this.promptDashboardPendingRefreshOnReveal.delete(panelKey);
+		this.promptDashboardVisibleRefreshGraceUntilByPanel.delete(panelKey);
+		if (disposedCurrentEditorPanel) { this.promptDashboardService.pauseActiveScope('panel-closed'); }
+		try {
+			await this.promptVoiceService.cancel(panelKey);
+			await this.awaitPendingReportPersist(this.panelPromptRefs.get(panelKey)?.id);
+			if (!silent && openPanels.get(panelKey) === panel) {
+				try {
+					await this.flushPanelEdits(panelKey);
+				} catch (error) {
+					// Для временного отказа повторяем обычную проверку владельца и запись свежей ревизии один раз.
+					const code = (error as NodeJS.ErrnoException | null)?.code;
+					if (!code || !['EBUSY', 'EAGAIN', 'EINTR', 'ELOCKED', 'Unavailable'].includes(code)) { throw error; }
+					await this.flushPanelEdits(panelKey);
+				}
+			}
+		} catch (error) {
+			const message = this.formatSaveConflictMessage(error);
+			const draft = this.panelLatestPromptSnapshots.get(panelKey) || this.panelPromptRefs.get(panelKey);
+			if (!silent && draft && openPanels.get(panelKey) === panel) {
+				await this.openPromptRecovery(draft, this.panelBasePrompts.get(panelKey) || null, this.panelPromptRefs.get(panelKey), message, isRu);
+			} else {
+				vscode.window.showErrorMessage(isRu ? `Ошибка сохранения: ${message}` : `Save error: ${message}`);
+			}
+		}
+		for (const key of linkedKeys) {
+			if (openPanels.get(key) !== panel) { continue; }
+			this.clearPromptDashboardReactiveRefreshTimer(key, true);
+			this.promptDashboardPendingRefreshOnReveal.delete(key);
+			this.promptDashboardVisibleRefreshGraceUntilByPanel.delete(key);
+			this.disposeGitOverlaySession(key);
+			openPanels.delete(key);
+			this.panelPromptRefs.delete(key);
+			this.panelBootIds.delete(key);
+			this.pendingReadyPromptMessages.delete(key);
+			this.panelForceMainTabOnNextOpen.delete(key);
+			this.pendingPanelMessages.delete(key);
+			this.chatTrackingDisposables.get(key)?.dispose();
+			this.chatTrackingDisposables.delete(key);
+			this.panelDirtySetters.delete(key);
+			this.panelDirtyFlags.delete(key);
+			this.panelPromptConfigFieldChangedAt.delete(key);
+			this.panelLatestPromptSnapshots.delete(key);
+			this.panelBasePrompts.delete(key);
+			this.clearContentEditorBinding(key);
+			this.clearReportEditorBinding(key);
+			this.clearPromptPlanTracking(key);
+		}
+
+		if (disposedCurrentEditorPanel && !this.isShuttingDown && !openPanels.has(SINGLE_EDITOR_PANEL_KEY)) {
+			await this.stateService.saveStartupEditorRestoreState(false, null);
+		}
+	}
+
+	/** При ошибке основного хранилища открывает сохранённый JSON либо отдельный документ для «Сохранить как». */
+	private async openPromptRecovery(draft: Prompt, base: Prompt | null, owner: Prompt | undefined, message: string, isRu: boolean): Promise<void> {
+		const key = this.recoveryFolderKey(draft);
+		const backup = { draft: structuredClone(draft), base: base && structuredClone(base) };
+		const reportEdit = owner && this.localReportEdits.get(owner);
+		if (backup.base && reportEdit) { backup.base.report = reportEdit.base; }
+		// При повторном отказе сохраняем последнюю правку, даже если форма успела поменять имя папки.
+		const previousKey = this.getRecoveryKey(owner);
+		if (previousKey) {
+			this.recoveryDrafts.delete(previousKey);
+			this.recoveryDrafts.set(key, backup);
+		}
+		let uri: vscode.Uri | undefined;
+		try { uri = await this.stateService.writePromptRecovery(draft); } catch { /* Остаётся локальный документ редактора. */ }
+		let notice: string;
+		try {
+			await this.showRecoveryDocument(draft, uri);
+			notice = uri
+				? (isRu ? 'Открыта сохранённая копия черновика.' : 'A saved copy of the draft is open.')
+				: (isRu ? 'Черновик открыт отдельно. Сохраните его через «Сохранить как».' : 'The draft is open in a separate document. Use Save As to keep it.');
+		} catch {
+			if (uri) {
+				const file = `prompt-recovery/${path.basename(uri.fsPath)}`;
+				notice = isRu ? `Копия в хранилище расширения: ${file}` : `Copy in extension storage: ${file}`;
+			} else {
+				this.recoveryDrafts.set(key, backup);
+				const action = isRu ? 'Открыть копию черновика' : 'Open Draft Copy';
+				notice = isRu ? 'Черновик доступен в этом окне через команду Prompt Manager: Open Recovery Draft.'
+					: 'Use Prompt Manager: Open Recovery Draft in this window to open a separate copy.';
+				// Закрытие вкладки завершается сразу, независимо от выбора в уведомлении.
+				void Promise.resolve(vscode.window.showErrorMessage(
+					isRu ? `Ошибка сохранения: ${message}. ${notice}` : `Save error: ${message}. ${notice}`, action,
+				)).then(async selected => { if (selected === action) { await this.openRecoveryDraft(key); } }, () => undefined);
+				return;
+			}
+		}
+		vscode.window.showErrorMessage(isRu ? `Ошибка сохранения: ${message}. ${notice}` : `Save error: ${message}. ${notice}`);
+	}
+
+	/** Без URI открывается копия для «Сохранить как», независимая от исходной папки. */
+	private async showRecoveryDocument(draft: Prompt, uri?: vscode.Uri): Promise<void> {
+		const doc = uri ? await vscode.workspace.openTextDocument(uri) : await vscode.workspace.openTextDocument({
+			language: 'json', content: JSON.stringify(draft, null, 2),
+		});
+		await vscode.window.showTextDocument(doc, { preview: false });
+	}
+
+	/** Открывает отдельный JSON из памяти, даже если исходную папку переместили или занял другой промпт. */
+	async openRecoveryDraft(key?: string): Promise<void> {
+		const isRu = vscode.env.language.startsWith('ru');
+		if (!key && this.recoveryDrafts.size > 1) {
+			const options = [...this.recoveryDrafts].map(([entryId, { draft }]) => ({
+				entryId, label: draft.title || draft.id || (isRu ? 'Новый промпт' : 'New prompt'),
+				description: draft.archived ? `archive/${draft.id}` : draft.id,
+				detail: draft.promptUuid,
+			}));
+			const selected = await vscode.window.showQuickPick(options, {
+				placeHolder: isRu ? 'Выберите резервный черновик' : 'Select a recovery draft',
+			});
+			if (!selected) { return; }
+			key = selected.entryId;
+		}
+		const entry = key ? this.recoveryDrafts.get(key) : this.recoveryDrafts.values().next().value;
+		if (!entry) {
+			void vscode.window.showInformationMessage(isRu ? 'В этом окне нет такого резервного черновика.' : 'No matching recovery draft in this window.');
+			return;
+		}
+		try {
+			await this.showRecoveryDocument(entry.draft);
+		} catch {
+			void vscode.window.showErrorMessage(isRu ? 'Не удалось открыть редактор. Черновик остаётся в памяти этого окна.'
+				: 'Could not open the editor. The recovery draft is still available in this window.');
+		}
+	}
+
+	/** Переоткрытая копия с тем же UUID не должна снять резерв другой формы. */
+	private getRecoveryKey(owner?: Prompt): string | undefined {
+		if (!owner) { return undefined; }
+		for (const [key, entry] of this.recoveryDrafts) {
+			if (entry.owner === owner) { return key; }
+		}
+		return undefined;
+	}
+
+	/** Архивная и активная папки могут одновременно содержать копии с одинаковыми именем и UUID. */
+	private recoveryFolderKey(prompt: Pick<Prompt, 'id' | 'promptUuid' | 'archived'>): string {
+		return `${prompt.archived ? 'archive' : 'active'}:${buildSaveQueueKey(prompt.promptUuid, prompt.id)}`;
+	}
+
 	/** Attach the shared prompt editor lifecycle to a live or revived webview panel. */
 	private attachPromptEditorPanelRuntime(
 		panelKey: string,
@@ -9559,137 +9920,15 @@ export class EditorPanelManager {
 
 		panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'sidebar-icon.svg');
 
-		// Handle panel close — autosave unsaved changes silently.
-		panel.onDidDispose(async () => {
-			this.clearPromptDashboardReactiveRefreshTimer(panelKey, true);
-			this.promptDashboardPendingRefreshOnReveal.delete(panelKey);
-			this.promptDashboardVisibleRefreshGraceUntilByPanel.delete(panelKey);
-			await this.promptVoiceService.cancel(panelKey);
-			const promptIdForWait = (this.panelPromptRefs.get(panelKey)?.id || '').trim();
-			await this.awaitPendingReportPersist(promptIdForWait);
-			const promptRefSnapshot = this.panelPromptRefs.get(panelKey)
-				? JSON.parse(JSON.stringify(this.panelPromptRefs.get(panelKey))) as Prompt
-				: null;
-			const latestPromptSnapshot = this.panelLatestPromptSnapshots.get(panelKey)
-				? JSON.parse(JSON.stringify(this.panelLatestPromptSnapshots.get(panelKey))) as Prompt
-				: null;
-			const basePromptSnapshot = this.panelBasePrompts.get(panelKey)
-				? JSON.parse(JSON.stringify(this.panelBasePrompts.get(panelKey))) as Prompt
-				: null;
-			const linkedKeys = [...openPanels.entries()]
-				.filter(([, p]) => p === panel)
-				.map(([key]) => key);
-			const disposedCurrentEditorPanel = linkedKeys.includes(SINGLE_EDITOR_PANEL_KEY);
-			if (disposedCurrentEditorPanel) {
-				this.promptDashboardService.pauseActiveScope('panel-closed');
+		panel.onDidDispose(() => {
+			const close = this.closePromptEditorPanel(panelKey, panel, isRu).catch(error => {
+				vscode.window.showErrorMessage(this.formatSaveConflictMessage(error));
+			});
+			if (openPanels.get(panelKey) === panel) {
+				this.pendingEditorClose = close;
+				void close.finally(() => { if (this.pendingEditorClose === close) { this.pendingEditorClose = null; } });
 			}
-			const skipUnsavedPrompt = this.silentClosePanels.has(panel);
-			this.silentClosePanels.delete(panel);
-			this.clearPromptPlanTracking(panelKey);
-			for (const key of linkedKeys) {
-				this.clearPromptDashboardReactiveRefreshTimer(key, true);
-				this.promptDashboardPendingRefreshOnReveal.delete(key);
-				this.promptDashboardVisibleRefreshGraceUntilByPanel.delete(key);
-				this.disposeGitOverlaySession(key);
-				openPanels.delete(key);
-				this.panelPromptRefs.delete(key);
-				this.panelBootIds.delete(key);
-				this.pendingReadyPromptMessages.delete(key);
-				this.panelForceMainTabOnNextOpen.delete(key);
-				this.pendingPanelMessages.delete(key);
-				this.chatTrackingDisposables.get(key)?.dispose();
-				this.chatTrackingDisposables.delete(key);
-				this.panelDirtySetters.delete(key);
-				this.panelDirtyFlags.delete(key);
-				this.panelPromptConfigFieldChangedAt.delete(key);
-				this.panelLatestPromptSnapshots.delete(key);
-				this.panelBasePrompts.delete(key);
-				this.clearContentEditorBinding(key);
-				this.clearReportEditorBinding(key);
-				this.clearPromptPlanTracking(key);
-			}
-
-			if (disposedCurrentEditorPanel && !this.isShuttingDown) {
-				await this.stateService.saveStartupEditorRestoreState(false, null);
-			}
-
-			if (skipUnsavedPrompt) {
-				return;
-			}
-			const currentSnapshot: Prompt = latestPromptSnapshot
-				? JSON.parse(JSON.stringify(latestPromptSnapshot))
-				: promptRefSnapshot
-					? JSON.parse(JSON.stringify(promptRefSnapshot))
-					: basePromptSnapshot
-						? JSON.parse(JSON.stringify(basePromptSnapshot))
-						: createDefaultPrompt('');
-			let hasUnsavedChanges = this.panelDirtyFlags.get(panelKey) || false;
-			if (!hasUnsavedChanges) {
-				if (currentSnapshot.id) {
-					const persisted = await this.storageService.getPrompt(currentSnapshot.id);
-					this.mergeExternalReportIfUnchanged(currentSnapshot, persisted, basePromptSnapshot);
-					hasUnsavedChanges = this.hasMeaningfulPromptDiff(currentSnapshot, persisted);
-				} else {
-					hasUnsavedChanges = Boolean(
-						currentSnapshot.title
-						|| currentSnapshot.description
-						|| currentSnapshot.content
-						|| currentSnapshot.report
-						|| currentSnapshot.projects.length
-						|| currentSnapshot.languages.length
-						|| currentSnapshot.frameworks.length
-						|| currentSnapshot.skills.length
-						|| currentSnapshot.mcpTools.length
-						|| currentSnapshot.hooks.length
-						|| currentSnapshot.taskNumber
-						|| currentSnapshot.branch
-						|| currentSnapshot.model
-						|| currentSnapshot.contextFiles.length
-					);
-				}
-			}
-
-			if (hasUnsavedChanges) {
-				const dirtySnapshot: Prompt = latestPromptSnapshot
-					? JSON.parse(JSON.stringify(latestPromptSnapshot))
-					: promptRefSnapshot
-						? JSON.parse(JSON.stringify(promptRefSnapshot))
-						: basePromptSnapshot
-							? JSON.parse(JSON.stringify(basePromptSnapshot))
-							: createDefaultPrompt('');
-				const aiEnrichmentPlan = this.resolvePromptAiEnrichmentPlan(dirtySnapshot, promptRefSnapshot || basePromptSnapshot);
-				this.applyPromptFallbacksForPendingAiEnrichment(dirtySnapshot, aiEnrichmentPlan);
-				try {
-					const sourceId = dirtySnapshot.id || undefined;
-					const renameFromId = await this.ensurePromptIdMatchesTitle(dirtySnapshot, sourceId);
-					await this.guardReportOverwriteBeforeSave(panelKey, dirtySnapshot, basePromptSnapshot);
-					const persistedPrompt = dirtySnapshot.id ? await this.storageService.getPrompt(renameFromId || dirtySnapshot.id) : null;
-					this.mergeExternalReportIfUnchanged(dirtySnapshot, persistedPrompt, basePromptSnapshot);
-					dirtySnapshot.timeSpentUntracked = Math.max(0, dirtySnapshot.timeSpentUntracked || 0);
-					dirtySnapshot.timeSpentOnTask = Math.max(0, dirtySnapshot.timeSpentOnTask || 0);
-					const savedPrompt = await this.saveEditorPrompt(dirtySnapshot, sourceId);
-					this.panelDirtyFlags.set(panelKey, false);
-					this.panelLatestPromptSnapshots.set(panelKey, null);
-					this.panelBasePrompts.set(panelKey, JSON.parse(JSON.stringify(savedPrompt)));
-					if (aiEnrichmentPlan.needsAiEnrichment) {
-						void this.scheduleBackgroundAiEnrichment(
-							savedPrompt.id,
-							savedPrompt.promptUuid,
-							savedPrompt.content,
-							aiEnrichmentPlan.needsTitle,
-							aiEnrichmentPlan.needsDescription,
-							panelKey,
-						);
-					}
-					await this.broadcastAvailableLanguagesAndFrameworks();
-					this._onDidSave.fire(savedPrompt.id);
-				} catch (err) {
-					const message = this.formatSaveConflictMessage(err);
-					vscode.window.showErrorMessage(
-						isRu ? `Ошибка сохранения: ${message}` : `Save error: ${message}`
-					);
-				}
-			}
+			return close;
 		});
 
 		panel.onDidChangeViewState((event) => {
@@ -9748,12 +9987,31 @@ export class EditorPanelManager {
 				if (!currentPrompt) {
 					return;
 				}
+				if (msg.type === 'promptExternalConfigApplied') {
+					const pending = this.pendingEditorFolders.get(currentPrompt);
+					if (!msg.bootId || msg.bootId !== this.panelBootIds.get(panelKey) || msg.promptUuid !== currentPrompt.promptUuid
+						|| (msg.id !== currentPrompt.id && !pending?.sources.has(msg.id)) || !Array.isArray(msg.fields)) { return; }
+					const previous = this.observedEditorFields.get(currentPrompt);
+					const revision = (previous?.revision || 0) + 1;
+					const fields = new Map(previous?.fields);
+					for (const change of msg.fields) {
+						if (change && PROMPT_FORM_SYNC_FIELDS.includes(change.field)) {
+							fields.set(change.field, { revision, value: change.value, formValue: change.value });
+							if (change.field === 'report') { this.localReportEdits.delete(currentPrompt); }
+						}
+					}
+					this.observedEditorFields.set(currentPrompt, { revision, fields });
+					return;
+				}
 				if (msg.type === 'ready') {
 					const activeBootId = this.panelBootIds.get(panelKey) || '';
 					if (activeBootId && (msg.bootId || '') !== activeBootId) {
 						return;
 					}
 				}
+				// Страница уже закрыта: её отложенный снимок не должен записать ни новую форму, ни копию в старой папке.
+				if ((msg.type === 'markDirty' || msg.type === 'savePrompt') && msg.bootId
+					&& msg.bootId !== this.panelBootIds.get(panelKey)) { return; }
 				if (msg.type === 'debugLog') {
 					this.logReportDebug(`webview.${msg.scope}.${msg.message}`, msg.payload && typeof msg.payload === 'object'
 						? msg.payload as Record<string, unknown>
@@ -9761,8 +10019,24 @@ export class EditorPanelManager {
 					return;
 				}
 				if (msg.type === 'markDirty') {
-					if (this.isStalePromptMessage(currentPrompt, msg.prompt, msg.promptId)) {
+					const incoming = msg.prompt;
+					const moved = this.matchPendingEditorFolder(currentPrompt, msg.prompt, panelKey, msg.bootId, msg.folderIdOnly);
+					if (moved && msg.prompt && (!msg.promptId || msg.promptId === (msg.prompt.id || '__new__'))) {
+						msg.prompt = this.rebaseEditorForm(moved.base, msg.prompt, moved.saved);
+						msg.promptId = msg.prompt.id;
+					} else if (msg.prompt?.id && msg.prompt.id === currentPrompt.id && msg.prompt.promptUuid === currentPrompt.promptUuid) {
+						const observed = this.observedEditorFields.get(currentPrompt);
+						const base = this.panelBasePrompts.get(panelKey);
+						if (observed && base) { msg.prompt = this.rebaseEditorForm(this.withObservedFields(base, undefined, observed), msg.prompt, base); }
+					}
+					if ((currentPrompt.id && msg.prompt && !msg.prompt.id)
+						|| this.isStalePromptMessage(currentPrompt, msg.prompt, msg.promptId)) {
 						return;
+					}
+					if (msg.dirty && incoming) {
+						const base = moved?.base || this.withObservedFields(this.panelBasePrompts.get(panelKey) || currentPrompt,
+							undefined, this.observedEditorFields.get(currentPrompt));
+						this.recordReportEdit(currentPrompt, base.report || '', incoming.report || '');
 					}
 
 					const latestPromptState = this.panelLatestPromptSnapshots.get(panelKey) || null;
@@ -10025,9 +10299,10 @@ export class EditorPanelManager {
 	}
 
 	/** Сохраняет все принятые ревизии перед переходом; тесты: editorPanelManager.test.ts. */
-	private async persistPanelBeforeSwitch(panelKey: string, requestVersion: number): Promise<void> {
+	private async flushPanelEdits(panelKey: string, requestVersion?: number): Promise<void> {
+		const closing = requestVersion === undefined;
 		let awaitedSave: Promise<void> | undefined;
-		while (!this.isOpenPromptRequestStale(requestVersion)) {
+		while (requestVersion === undefined || !this.isOpenPromptRequestStale(requestVersion)) {
 			// После ожидания берём свежий снимок: за время записи могли прийти дополнительные правки.
 			const pendingSave = this.pendingPromptSaveByPanelKey.get(panelKey);
 			if (pendingSave && pendingSave !== awaitedSave) {
@@ -10043,31 +10318,43 @@ export class EditorPanelManager {
 			const revision = this.getPanelLatestLocalPromptRevision(panelKey);
 			const dirty = this.panelDirtyFlags.get(panelKey) || false;
 			const unsaved = !snapshot.id && this.hasPromptDataWithoutId(snapshot);
-			if (!dirty && !unsaved && base && !this.hasMeaningfulPromptDiff(snapshot, base)) { return; }
-			if (!dirty && !unsaved && snapshot.id) {
+			const owner = this.panelPromptRefs.get(panelKey);
+			const recovered = this.getRecoveryKey(owner);
+			if (!recovered && (!dirty || closing) && !unsaved && base && !this.hasMeaningfulPromptDiff(snapshot, base)) { return; }
+			if (!recovered && !dirty && !unsaved && snapshot.id) {
 				const persisted = await this.storageService.getPrompt(snapshot.id);
 				if (this.getPanelLatestLocalPromptRevision(panelKey) > revision) { continue; }
 				if (!this.hasMeaningfulPromptDiff(snapshot, persisted)) { return; }
 			}
-			const saved = await this.persistPromptSnapshotForSwitch(snapshot, base, panelKey);
+			const pending = owner && this.pendingEditorFolders.get(owner);
+			const saved = await this.persistEditorSnapshot(snapshot, pending?.saved || base, panelKey, closing ? 'close' : 'switch');
 			if (!saved) { return; }
+			if (recovered && this.recoveryDrafts.get(recovered)?.owner === owner) { this.recoveryDrafts.delete(recovered); }
 			this.panelBasePrompts.set(panelKey, JSON.parse(JSON.stringify(saved)));
 			const newer = this.panelLatestPromptSnapshots.get(panelKey);
 			if (newer && this.getPanelLatestLocalPromptRevision(panelKey) > revision) {
-				// Переносим только identity сохранённой папки, не затирая текст следующей ревизии.
-				this.panelLatestPromptSnapshots.set(panelKey, {
-					...newer, id: saved.id, promptUuid: saved.promptUuid, updatedAt: saved.updatedAt,
-				});
+				// Сравнение с только что записанной ревизией учитывает и явную отмену правки во время перехода.
+				this.panelLatestPromptSnapshots.set(panelKey, this.rebaseEditorForm(snapshot, newer, saved));
+				if (owner && pending && this.pendingEditorFolders.get(owner) === pending) {
+					const edits = this.getEditorFormEdits(pending.saved, snapshot);
+					for (const source of pending.sources.values()) { source.base = { ...source.base, ...edits }; }
+					this.rememberEditorFolder(owner, pending.saved.id, snapshot, saved);
+				}
 			} else {
 				this.setPanelPromptRef(panelKey, saved);
 				this.panelLatestPromptSnapshots.set(panelKey, null);
 				this.panelDirtyFlags.set(panelKey, false);
 			}
 			this._onDidSave.fire(saved.id);
+			if (closing) { await this.broadcastAvailableLanguagesAndFrameworks(); }
 		}
 	}
 
 	private async openPromptInternal(target: PromptOpenTarget, requestVersion: number): Promise<void> {
+		if (this.pendingEditorClose) {
+			await this.pendingEditorClose;
+			if (this.isOpenPromptRequestStale(requestVersion)) { return; }
+		}
 		const openStartedAt = Date.now();
 		const promptId = target.id;
 		const isNew = promptId === '__new__';
@@ -10174,7 +10461,7 @@ export class EditorPanelManager {
 
 		for (const [existingKey, existingPanel] of existingEntries) {
 			try {
-				await this.persistPanelBeforeSwitch(existingKey, requestVersion);
+				await this.flushPanelEdits(existingKey, requestVersion);
 			} catch (error) {
 				// Не заменяем редактор и его черновик после отказа записи.
 				if (promptLoadingSentToReusablePanel && reusableSingletonPanel
@@ -10225,16 +10512,19 @@ export class EditorPanelManager {
 		}
 
 		let restoredUnsaved = false;
-		if (this.pendingRestorePrompt) {
-			const canRestore = (isNew && !this.pendingRestorePrompt.id)
-				|| (!isNew && this.pendingRestorePrompt.id === prompt.id
-					&& (!target.promptUuid || this.pendingRestorePrompt.promptUuid === target.promptUuid));
-			if (canRestore) {
-				prompt = this.pendingRestorePrompt;
-				restoredUnsaved = this.pendingRestoreIsDirty;
-				this.pendingRestorePrompt = null;
-				this.pendingRestoreIsDirty = false;
-			}
+		// Панель могла закрыться во время загрузки назначения. Открываем его после завершения записи старой формы.
+		if (reusableSingletonPanel && (this.pendingEditorClose || openPanels.get(panelKey) !== reusableSingletonPanel)) {
+			if (!this.isOpenPromptRequestStale(requestVersion)) { await this.openPromptInternal(target, requestVersion); }
+			return;
+		}
+		const diskBase = prompt;
+		const recovery = isNew
+			? [...this.recoveryDrafts.values()].reverse().find(entry => !entry.draft.id && (!target.promptUuid || entry.draft.promptUuid === target.promptUuid))
+			: this.recoveryDrafts.get(this.recoveryFolderKey(prompt));
+		if (recovery) {
+			prompt = !isNew && recovery.base?.id === prompt.id && recovery.base.promptUuid === prompt.promptUuid
+				? this.rebaseEditorForm(recovery.base, recovery.draft, diskBase) : structuredClone(recovery.draft);
+			restoredUnsaved = true;
 		}
 
 		this.markPanelForceMainTabOnNextOpen(panelKey, isNew && !restoredUnsaved);
@@ -10263,11 +10553,17 @@ export class EditorPanelManager {
 		this.ensureContentEditorBinding(panelKey, prompt);
 		this.ensureReportEditorBinding(panelKey, prompt);
 		this.setPanelPromptRef(panelKey, prompt);
+		if (recovery) {
+			recovery.owner = prompt;
+			if (recovery.base && recovery.draft.report !== recovery.base.report && recovery.draft.report !== diskBase.report) {
+				this.recordReportEdit(prompt, recovery.base.report, recovery.draft.report);
+			}
+		}
 		this.panelDirtyFlags.set(panelKey, restoredUnsaved);
 		this.setPanelLatestLocalPromptRevision(panelKey, PROMPT_LOCAL_REVISION_DEFAULT);
 		this.setPanelPromptConfigFieldChangedAt(panelKey, null);
 		this.panelLatestPromptSnapshots.set(panelKey, restoredUnsaved ? JSON.parse(JSON.stringify(prompt)) : null);
-		this.panelBasePrompts.set(panelKey, JSON.parse(JSON.stringify(prompt)));
+		this.panelBasePrompts.set(panelKey, structuredClone(recovery ? { ...diskBase, promptUuid: prompt.promptUuid } : prompt));
 
 		const setPanelDirty = (v: boolean): void => {
 			this.panelDirtyFlags.set(panelKey, v);
@@ -10582,7 +10878,9 @@ export class EditorPanelManager {
 				const operationId = crypto.randomUUID();
 				const saveRequestId = (msg.requestId || '').trim() || undefined;
 				const saveLocalRevision = this.normalizePromptLocalRevision(msg.localRevision);
-				const sameForm = msg.prompt.id === currentPrompt.id && msg.prompt.promptUuid === currentPrompt.promptUuid;
+				const moved = this.matchPendingEditorFolder(currentPrompt, msg.prompt, panelKey, msg.bootId, msg.folderIdOnly);
+				const sameForm = Boolean(moved)
+					|| (msg.prompt.id === currentPrompt.id && msg.prompt.promptUuid === currentPrompt.promptUuid);
 				if (sameForm) {
 					this.setPanelLatestLocalPromptRevision(
 						panelKey,
@@ -10596,10 +10894,15 @@ export class EditorPanelManager {
 					msg.prompt.id || currentPrompt.id,
 				);
 				let finalSaveQueueKey = saveQueueKey;
-				const base = this.panelBasePrompts.get(panelKey) || currentPrompt;
+				const observed = sameForm ? this.observedEditorFields.get(currentPrompt) : undefined;
+				const loadedBase = this.panelBasePrompts.get(panelKey);
+				const panelBase = loadedBase || currentPrompt;
+				const base = moved?.base || this.withObservedFields(panelBase, undefined, observed);
 				const snapshot = structuredClone(msg.prompt);
 				const form: EditorFormSave = {
-					panelKey, snapshot,
+					panelKey, owner: currentPrompt, snapshot, folderIdOnly: msg.folderIdOnly, observed,
+					reportBase: sameForm && this.getPanelLatestLocalPromptRevision(panelKey) <= saveLocalRevision
+						? this.recordReportEdit(currentPrompt, base.report || '', snapshot.report || '') : base.report || '',
 					statusEdits: msg.source === 'status-change'
 						? { ...this.getEditorFormEdits(base, snapshot), status: snapshot.status }
 						: undefined,
@@ -10612,14 +10915,15 @@ export class EditorPanelManager {
 
 				// Окно может принять ручное редактирование, пока фоновое название ещё переносит папку.
 				const waitingForSave = this.pendingPromptSaveChainByPromptKey.has(this.resolvePromptSaveSerializationKey(msg.prompt));
-				const queued: QueuedEditorSave | undefined = waitingForSave && sameForm ? {
-					...form, base: structuredClone(base),
+				const target = moved?.saved || (loadedBase && snapshot.id && loadedBase.id === snapshot.id
+					&& loadedBase.promptUuid === snapshot.promptUuid ? loadedBase : undefined);
+				const queued: QueuedEditorSave | undefined = (waitingForSave || target) && sameForm ? {
+					...form, base: structuredClone(base), baseRevision: observed?.revision || 0, movedTo: target || undefined,
 				} : undefined;
 				if (queued) { this.queuedEditorSaves.add(queued); }
 				const saveTask = this.enqueuePromptSaveOperation(msg.prompt, async (): Promise<void> => {
 					if (queued) { this.queuedEditorSaves.delete(queued); }
-					const promptToSave = queued?.movedTo ? this.rebaseQueuedEditorSave(queued, queued.movedTo) : msg.prompt;
-					const detachedSave = this.isStalePromptMessage(currentPrompt, promptToSave);
+					const detachedSave = this.isStalePromptMessage(currentPrompt, queued?.movedTo || msg.prompt);
 					const saveStateId = (msg.prompt.id || '__new__').trim() || '__new__';
 					const savePromptUuid = msg.prompt.promptUuid || currentPrompt.promptUuid;
 					this.logReportDebug('savePrompt.received', {
@@ -10667,6 +10971,7 @@ export class EditorPanelManager {
 							id: saveStateId,
 							promptUuid: savePromptUuid,
 							saving: false,
+							...(saveStateId === '__new__' && savedPromptId ? { createdPromptId: savedPromptId } : {}),
 							...(saveRequestId ? { requestId: saveRequestId } : {}),
 						});
 						this.logReportDebug('savePrompt.visibleDone', {
@@ -10675,7 +10980,30 @@ export class EditorPanelManager {
 							source: msg.source || 'manual',
 						});
 					};
+					let retrySnapshot = snapshot;
 					try {
+						const reportEdit = { base: queued?.reportBase ?? form.reportBase, value: snapshot.report || '' };
+						let promptToSave = msg.prompt;
+						let persistedFormBase: Prompt | undefined;
+						if (queued?.movedTo) {
+							// После публикации папки сохраняем независимые правки, поступившие из другого окна.
+							const pending = this.pendingEditorFolders.get(currentPrompt);
+							const folder = pending && (!queued.snapshot.id || (msg.bootId && msg.bootId === this.panelBootIds.get(panelKey)))
+								? this.resolvePendingFolderFields(pending, queued.snapshot, queued.folderIdOnly, queued.observed) || moved : moved;
+							// Обычное сохранение читает актуальное состояние один раз. Для смены статуса чтение выполняет хранилище под блокировкой.
+							const latest = msg.source !== 'status-change' ? await this.storageService.getPrompt(queued.movedTo.id) : queued.movedTo;
+							if (!latest || latest.id !== queued.movedTo.id || latest.promptUuid !== queued.snapshot.promptUuid
+								|| latest.archived !== queued.movedTo.archived) {
+								throw new Error('Каталог промпта изменился. Откройте актуальную версию перед сохранением.');
+							}
+							// База очереди учитывает уже записанные правки и явно отменённые пользователем значения.
+							const formBase = this.withObservedFields(queued.base, queued.baseRevision, queued.observed);
+							promptToSave = this.rebaseEditorForm(formBase, queued.snapshot, latest, queued.statusEdits);
+							if (folder?.keepAutoTitle) { promptToSave.title = latest.title; }
+							persistedFormBase = latest;
+							retrySnapshot = this.rebaseEditorForm(formBase, queued.snapshot, queued.movedTo, queued.statusEdits);
+							if (folder?.keepAutoTitle) { retrySnapshot.title = queued.movedTo.title; }
+						}
 						const currentPromptForSave = await this.resolvePromptSaveBase(currentPrompt, promptToSave, detachedSave);
 						const saveSource = msg.source || 'manual';
 						const canUseCachedReportBinding = saveSource === 'status-change';
@@ -10725,13 +11053,13 @@ export class EditorPanelManager {
 							? currentPromptForSave
 							: (this.panelBasePrompts.get(panelKey) || null);
 						if (!detachedSave) {
-							await this.guardReportOverwriteBeforeSave(panelKey, promptToSave, basePrompt || null, reportBindingState);
+							await this.guardReportOverwriteBeforeSave(panelKey, promptToSave, basePrompt || null, reportBindingState, reportEdit);
 						}
 
 						// У нового промпта ещё нет сохранённой базы: вычисленный slug не является исходным каталогом.
 						const existingPrompt = !previousPromptId ? null : canUseCachedReportBinding
 							? (basePrompt || currentPromptForSave)
-							: await this.storageService.getPrompt(previousPromptId);
+							: persistedFormBase || await this.storageService.getPrompt(previousPromptId);
 						const allowStatusOverwrite = canUseCachedReportBinding;
 						this.mergePersistedPromptStateBeforeSave(
 							promptToSave,
@@ -10743,7 +11071,9 @@ export class EditorPanelManager {
 						const storageSaveStartedAt = Date.now();
 						const saved = await this.saveEditorPrompt(promptToSave, previousPromptId, {
 							historyReason: saveSource, existingPrompt,
-						}, form);
+							formEdits: persistedFormBase ? this.getEditorFormEdits(persistedFormBase, promptToSave) : undefined,
+							reportEdit: previousPromptId && sameForm && loadedBase ? reportEdit : undefined,
+						}, sameForm ? queued || form : undefined);
 						const storageDurationMs = Date.now() - storageSaveStartedAt;
 
 						/** Обновляем ключ очереди, если id изменился после сохранения (переименование, генерация id) */
@@ -10759,7 +11089,7 @@ export class EditorPanelManager {
 						const shouldNotifyArchiveRename = shouldNotifyReservedArchiveRename(requestedIdBase, saved.id, previousPromptId);
 						this.logReportDebug('savePrompt.saved', {
 							panelKey,
-							promptId: promptToSave.id,
+							promptId: saved.id,
 							source: saveSource,
 							durationMs: Date.now() - saveStartedAt,
 							storageDurationMs,
@@ -10808,54 +11138,64 @@ export class EditorPanelManager {
 
 						if (shouldApplyToCurrentPanel && panelKey.startsWith('new-')) {
 							openPanels.delete(panelKey);
-							openPanels.set(promptToSave.id, panel);
+							openPanels.set(saved.id, panel);
 							const dirtySetter = this.panelDirtySetters.get(panelKey);
 							if (dirtySetter) {
 								this.panelDirtySetters.delete(panelKey);
-								this.panelDirtySetters.set(promptToSave.id, dirtySetter);
+								this.panelDirtySetters.set(saved.id, dirtySetter);
 							}
 							const dirtyFlag = this.panelDirtyFlags.get(panelKey);
 							this.panelDirtyFlags.delete(panelKey);
-							this.panelDirtyFlags.set(promptToSave.id, Boolean(dirtyFlag));
+							this.panelDirtyFlags.set(saved.id, Boolean(dirtyFlag));
 							const configFieldChangedAt = this.panelPromptConfigFieldChangedAt.get(panelKey);
 							this.panelPromptConfigFieldChangedAt.delete(panelKey);
-							this.setPanelPromptConfigFieldChangedAt(promptToSave.id, configFieldChangedAt || null);
+							this.setPanelPromptConfigFieldChangedAt(saved.id, configFieldChangedAt || null);
 							const latestSnapshot = this.panelLatestPromptSnapshots.get(panelKey);
 							this.panelLatestPromptSnapshots.delete(panelKey);
-							this.panelLatestPromptSnapshots.set(promptToSave.id, latestSnapshot ? JSON.parse(JSON.stringify(latestSnapshot)) : null);
+							this.panelLatestPromptSnapshots.set(saved.id, latestSnapshot ? JSON.parse(JSON.stringify(latestSnapshot)) : null);
 							const latestLocalRevision = this.getPanelLatestLocalPromptRevision(panelKey);
 							this.panelLatestLocalPromptRevisions.delete(panelKey);
-							this.setPanelLatestLocalPromptRevision(promptToSave.id, latestLocalRevision);
+							this.setPanelLatestLocalPromptRevision(saved.id, latestLocalRevision);
 							const basePrompt = this.panelBasePrompts.get(panelKey);
 							this.panelBasePrompts.delete(panelKey);
-							this.panelBasePrompts.set(promptToSave.id, basePrompt ? JSON.parse(JSON.stringify(basePrompt)) : JSON.parse(JSON.stringify(promptForPanel)));
-							this.rebindContentEditorPanelKey(panelKey, promptToSave.id);
-							this.rebindReportEditorPanelKey(panelKey, promptToSave.id);
+							this.panelBasePrompts.set(saved.id, basePrompt ? JSON.parse(JSON.stringify(basePrompt)) : JSON.parse(JSON.stringify(promptForPanel)));
+							this.rebindContentEditorPanelKey(panelKey, saved.id);
+							this.rebindReportEditorPanelKey(panelKey, saved.id);
 						}
 
 						if (shouldApplyToCurrentPanel) {
-							const stateKey = panelKey.startsWith('new-') ? promptToSave.id : panelKey;
+							const stateKey = panelKey.startsWith('new-') ? saved.id : panelKey;
 							const latestLocalRevision = this.getPanelLatestLocalPromptRevision(stateKey);
 							const hasNewerLocalSnapshot = latestLocalRevision > saveLocalRevision;
 							this.panelDirtyFlags.set(stateKey, hasNewerLocalSnapshot);
 							if (!hasNewerLocalSnapshot) {
 								this.setPanelPromptConfigFieldChangedAt(stateKey, null);
 								this.panelLatestPromptSnapshots.set(stateKey, null);
+							} else if (snapshot.id !== saved.id) {
+								const newer = this.panelLatestPromptSnapshots.get(stateKey);
+								if (newer && newer.id === snapshot.id && newer.promptUuid === saved.promptUuid) {
+									this.panelLatestPromptSnapshots.set(stateKey, this.rebaseEditorForm(snapshot, newer, saved));
+								}
 							}
 							this.panelBasePrompts.set(stateKey, JSON.parse(JSON.stringify(promptForPanel)));
 						}
 
 						if (shouldApplyToCurrentPanel) {
+							// Страница со старым именем должна узнать собственный запрос в обоих ответах.
+							const previousId = snapshot.id && snapshot.id !== saved.id ? snapshot.id : renameFromId;
+							const intermediate = renameFromId && renameFromId !== previousId ? { movedFromId: renameFromId } : {};
 							this.updatePromptPanelTitle(panel, saved);
 							await postMessage({
 								type: 'promptSaved',
 								prompt: saved,
-								previousId: renameFromId,
+								previousId,
+								...intermediate,
 								...(saveRequestId ? { requestId: saveRequestId } : {}),
 							});
 							await postMessage(this.buildPromptMessage(promptForPanel, {
 								reason: 'save',
-								previousId: renameFromId,
+								previousId,
+								...intermediate,
 								...(saveRequestId ? { requestId: saveRequestId } : {}),
 							}));
 							if (shouldNotifyArchiveRename) {
@@ -10888,9 +11228,15 @@ export class EditorPanelManager {
 							);
 						}
 
-						this._onDidSave.fire(promptToSave.id);
+						this._onDidSave.fire(saved.id);
 					} catch (error) {
 						saveQueueResolve!(null);
+						// При закрытии страница могла уже сбросить dirty. Оставляем её снимок до записи или восстановления.
+						if (sameForm && this.panelPromptRefs.get(panelKey) === currentPrompt
+							&& this.getPanelLatestLocalPromptRevision(panelKey) <= saveLocalRevision) {
+							this.panelLatestPromptSnapshots.set(panelKey, retrySnapshot);
+							this.panelDirtyFlags.set(panelKey, true);
+						}
 						const message = this.formatSaveConflictMessage(error);
 						postMessage({
 							type: 'error',

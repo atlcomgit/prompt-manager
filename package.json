@@ -82,6 +82,11 @@
         "category": "Prompt Manager"
       },
       {
+        "command": "promptManager.openRecoveryDraft",
+        "title": "Open Recovery Draft",
+        "category": "Prompt Manager"
+      },
+      {
         "command": "promptManager.createPrompt",
         "title": "Create New Prompt",
         "category": "Prompt Manager",

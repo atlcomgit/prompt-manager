@@ -756,6 +756,8 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 		}),
 
+		vscode.commands.registerCommand('promptManager.openRecoveryDraft', () => editorPanelManager.openRecoveryDraft()),
+
 		vscode.commands.registerCommand('promptManager.deletePrompt', async () => {
 			const prompts = await storageService.listPrompts();
 			const items = prompts.map(p => ({ label: p.title || p.id, id: p.id }));

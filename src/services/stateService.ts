@@ -7,6 +7,8 @@ import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs/promises';
+import { randomUUID } from 'node:crypto';
+import type { Prompt } from '../types/prompt.js';
 import { lock } from 'proper-lockfile';
 import { refreshUserSettingsSnapshot } from './userSettingsSnapshot.js';
 import { QuickCommandSettings, QUICK_COMMAND_PREFIX, QUICK_COMMAND_TRANSACTION } from './quickCommandSettings.js';
@@ -140,6 +142,25 @@ export class StateService {
 	}
 
 	constructor(private readonly context: vscode.ExtensionContext) { }
+
+	/** Сохраняет отдельную копию не записанной при закрытии формы вне файлов проекта. */
+	async writePromptRecovery(prompt: Prompt): Promise<vscode.Uri> {
+		const parent = this.context.storageUri || this.context.globalStorageUri;
+		const directory = path.join(parent.fsPath, 'prompt-recovery');
+		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		const file = path.join(directory, `draft-${randomUUID()}.json`);
+		const temporary = `${file}.tmp`;
+		const handle = await fs.open(temporary, 'wx', 0o600);
+		try {
+			try { await handle.writeFile(JSON.stringify(prompt, null, 2)); }
+			finally { await handle.close(); }
+			await fs.rename(temporary, file);
+		} catch (error) {
+			await fs.rm(temporary, { force: true });
+			throw error;
+		}
+		return vscode.Uri.file(file);
+	}
 
 	private getPreferredWorkspaceStateDbPath(): string | null {
 		const storageUriPath = this.context.storageUri?.fsPath;

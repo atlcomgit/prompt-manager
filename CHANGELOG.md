@@ -6,6 +6,15 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-12-01
+
+#### Fixed
+- Keep pending edits across manual and automatic folder renames, including a switch during a rename. Saving after the first folder acknowledgement and closing the editor preserve unrelated changes written from another window.
+- Retry a temporarily busy save on close and open a recovery copy if it still fails. Rapid repeated saves now accept the latest request after folder renames, and project edits preserve notes updated by another window.
+- Preserve text and notes from another window when a background title rename finishes before the editor closes or switches. Keep an in-memory recovery draft until the reopened form is saved.
+- Respect explicit text reverts after a background rename and preserve newer external text when saving other fields. **Prompt Manager: Open Recovery Draft** opens a separate JSON copy even if the original folder has moved.
+- Protect conflicting report edits under the write lock across saves, status changes, switches and closes. Regular saves preserve independent changes from another window, and delayed configuration updates preserve newer local input.
+
 ### 2026-11-30
 
 #### Fixed

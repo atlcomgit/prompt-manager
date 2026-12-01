@@ -100,6 +100,10 @@ interface PromptSaveOptions {
 	skipHistory?: boolean;
 	previousId?: string;
 	existingPrompt?: Prompt | null;
+	/** Только эти правки подготовленной формы накладываются на фактическую запись под блокировкой UUID. */
+	formEdits?: Partial<Prompt>;
+	/** Исходный отчёт формы и её значение на момент отправки. Проверяются вместе с содержимым папки под блокировкой. */
+	reportEdit?: { base: string; value: string };
 }
 
 /** Daily time summary for a prompt inside the selected statistics period. */
@@ -1516,7 +1520,8 @@ export class StorageService implements vscode.Disposable {
 		const location = sourceLocation ?? this.resolvePromptStorageLocationSync(sourceId);
 		const stored = this.readStoredConfig(location);
 		const samePrompt = location && stored?.promptUuid === prompt.promptUuid;
-		const staleArchive = samePrompt && location.archived && !prompt.archived;
+		const staleArchive = samePrompt && (options?.formEdits
+			? location.archived !== Boolean(prompt.archived) : location.archived && !prompt.archived);
 		if (staleArchive || (!samePrompt && (expectedId || await this.findPromptLocationByUuid(prompt.promptUuid, true)))) {
 			// Это запоздавший снимок перемещённой, удалённой или заменённой задачи.
 			// Его статус и тексты нельзя переносить на актуальный промпт без повторного открытия.
@@ -1524,11 +1529,24 @@ export class StorageService implements vscode.Disposable {
 		}
 		const previousId = samePrompt ? sourceId : undefined;
 		const existingPrompt = previousId
-			? (provided?.id === previousId && provided.promptUuid === prompt.promptUuid
+			? (!options?.formEdits && !options?.reportEdit && provided?.id === previousId && provided.promptUuid === prompt.promptUuid
 				? provided : await this.readPromptAtLocation(previousId, location, true))
 			: null;
-		if (previousId && !existingPrompt) {
+		if ((previousId || options?.formEdits) && !existingPrompt) {
 			throw new Error('Не удалось прочитать исходный промпт для сохранения.');
+		}
+		// Другое окно могло записать текст после подготовки формы, но до получения блокировки.
+		if (existingPrompt && options?.formEdits) {
+			prompt = {
+				...existingPrompt, ...options.formEdits,
+				id: prompt.id, promptUuid: existingPrompt.promptUuid, archived: existingPrompt.archived,
+			};
+		}
+		if (existingPrompt && options?.reportEdit) {
+			const { base, value } = options.reportEdit;
+			const diskReport = existingPrompt.report || '';
+			if (value !== base && diskReport !== base && diskReport !== value) { throw new Error('REPORT_CONFLICT'); }
+			prompt.report = value === base ? diskReport : value;
 		}
 		const reason = this.normalizeHistoryReason(options?.historyReason);
 		const shouldCaptureHistory = !options?.skipHistory && Boolean(existingPrompt);

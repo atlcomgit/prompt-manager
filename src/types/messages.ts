@@ -8,6 +8,8 @@ import type { DockerComposeProjectActionKind, DockerContainerActionKind, DockerW
 import type { DashboardQuickCommandEdit, DashboardQuickCommandTarget, DashboardQuickNotesWidgetState, PromptDashboardPreferences } from './promptDashboardPreferences.js';
 import type { BashScriptsRequest, BashScriptsResponse } from './bashScripts.js';
 import type { QuickCommandTemplateResult } from '../utils/quickCommandTemplate.js';
+import type { PromptFormSyncField } from '../utils/promptExternalSync.js';
+import type { PromptFieldChange } from '../utils/promptSaveFeedback.js';
 import type {
 	QuickNoteAttachSource,
 	QuickNoteChecklistSuggestionInput,
@@ -61,8 +63,14 @@ export type WebviewToExtensionMessage =
 	/** Чтение текста для одной карточки без открытия редактора и побочных записей. */
 	| { type: 'getPromptHoverPreview'; target: PromptHoverTarget; requestId: string }
 	| { type: 'getPrompt'; id: string }
+	/** Значения конфигурации, текста и отчёта, уже принятые этой страницей. */
+	| { type: 'promptExternalConfigApplied'; bootId: string; id: string; promptUuid: string;
+		fields: Array<{ field: PromptFormSyncField; value?: Prompt[PromptFormSyncField] }> }
 	| {
 		type: 'savePrompt';
+		bootId?: string;
+		/** Страница уже знает имя папки, но поля ещё основаны на первом черновике. */
+		folderIdOnly?: boolean;
 		prompt: Prompt;
 		source?: 'manual' | 'status-change' | 'autosave';
 		requestId?: string;
@@ -241,6 +249,8 @@ export type WebviewToExtensionMessage =
 	| { type: 'exportStatisticsXlsx'; rows: PromptStatistics['reportRows'] }
 	| {
 		type: 'markDirty';
+		bootId?: string;
+		folderIdOnly?: boolean;
 		dirty: boolean;
 		prompt?: Prompt;
 		promptId?: string;
@@ -301,7 +311,11 @@ export type ExtensionToWebviewMessage =
 		type: 'prompt';
 		prompt: Prompt | null;
 		reason?: 'open' | 'save' | 'sync' | 'ai-enrichment' | 'external-config';
+		enrichmentChanges?: PromptFieldChange[];
+		externalConfigChanges?: PromptFieldChange[];
+		recoveredDraft?: boolean;
 		previousId?: string;
+		movedFromId?: string;
 		requestId?: string;
 		openRequestVersion?: number;
 		editorViewState?: EditorPromptViewState;
@@ -315,7 +329,7 @@ export type ExtensionToWebviewMessage =
 		aiEnrichment?: { title: boolean; description: boolean };
 	}
 	| { type: 'promptAgentProgress'; promptId: string; promptUuid?: string; progress?: number }
-	| { type: 'promptSaved'; prompt: PromptConfig; previousId?: string; requestId?: string }
+	| { type: 'promptSaved'; prompt: PromptConfig; previousId?: string; movedFromId?: string; requestId?: string }
 	| { type: 'promptAiEnrichmentState'; promptId: string; promptUuid?: string; title: boolean; description: boolean }
 	| { type: 'promptDeleted'; id: string }
 	| { type: 'promptDuplicated'; prompt: PromptConfig }
@@ -411,14 +425,15 @@ export type ExtensionToWebviewMessage =
 	| { type: 'availableFrameworks'; options: Array<{ id: string; name: string }> }
 	| { type: 'startChatPreflightResult'; requestId?: string; shouldOpenGitFlow: boolean; snapshot?: GitOverlaySnapshot }
 	| { type: 'triggerStartChat'; promptId?: string }
-	| { type: 'promptSaving'; id: string; promptUuid?: string; saving: boolean; requestId?: string }
+	| { type: 'promptSaving'; id: string; promptUuid?: string; saving: boolean; requestId?: string; createdPromptId?: string }
 	| { type: 'triggerCreatePrompt' }
 	| { type: 'chatStarted'; promptId: string; requestId?: string }
 	| { type: 'chatContextAutoLoadState'; promptId: string; requestId?: string; state: ChatContextAutoLoadStateMessage }
 	| { type: 'chatRequestStarted'; promptId: string; requestId?: string; sessionId?: string }
 	| { type: 'chatMemorySummary'; promptId: string; memorySummary: ChatMemorySummary }
 	| { type: 'promptContentUpdated'; content: string; writingDeltaMs?: number }
-	| { type: 'reportContentUpdated'; report: string; timeSpentWriting?: number; timeSpentOnTask?: number; updatedAt?: string }
+	| { type: 'reportContentUpdated'; report: string; persisted?: boolean; promptId?: string; promptUuid?: string;
+		timeSpentWriting?: number; timeSpentOnTask?: number; updatedAt?: string }
 	| { type: 'promptPlanUpdated'; promptId?: string; exists: boolean; content: string }
 	| { type: 'contentEditorOpened' }
 	| { type: 'contentEditorClosed'; reverted: boolean; content: string }

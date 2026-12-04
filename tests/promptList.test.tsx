@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import type { PromptConfig, PromptCustomGroup } from '../src/types/prompt.js';
+import { groupSidebarPrompts } from '../src/utils/sidebarGrouping.js';
 import { PromptList } from '../src/webview/sidebar/components/PromptList.js';
 import { withLocale } from './testLocale.js';
 
@@ -57,13 +58,13 @@ function makeCustomGroup(overrides: Partial<PromptCustomGroup> = {}): PromptCust
 }
 
 function renderPromptListMarkup(color: string): string {
+	const customGroups = [makeCustomGroup({ color })];
 	return withLocale('en', () => renderToStaticMarkup(React.createElement(PromptList, {
-		groups: { 'group-1': [makePrompt()] },
-		groupBy: 'custom',
+		groups: groupSidebarPrompts([makePrompt()], 'custom', customGroups, 'No group'),
 		viewMode: 'detailed',
 		collapsedGroups: {},
 		selectedId: null,
-		customGroups: [makeCustomGroup({ color })],
+		customGroups,
 		onToggleGroup: () => { },
 		onOpen: () => { },
 		onDelete: () => { },

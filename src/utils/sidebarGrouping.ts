@@ -1,4 +1,71 @@
-import type { FilterState, GroupBy } from '../types/prompt.js';
+import {
+	PROMPT_CUSTOM_GROUP_NONE_KEY, PROMPT_STATUS_ORDER,
+	type FilterState, type GroupBy, type PromptConfig, type PromptCustomGroup,
+} from '../types/prompt.js';
+
+type GroupKind = Exclude<GroupBy, 'statusAndGroups'>;
+
+/** У раздела есть собственный ключ сворачивания, даже если статус и ID пользовательской группы совпадают. */
+export interface SidebarPromptGroup {
+	kind: GroupKind;
+	name: string;
+	collapseKey: string;
+	prompts: PromptConfig[];
+}
+
+/** Группируем уже отфильтрованные и отсортированные промпты; порядок строк в каждом разделе сохраняется. */
+export function groupSidebarPrompts(
+	prompts: PromptConfig[],
+	groupBy: GroupBy,
+	customGroups: PromptCustomGroup[],
+	noGroupLabel: string,
+): SidebarPromptGroup[] {
+	if (!prompts.length) { return []; }
+	if (groupBy === 'none') {
+		return [{ kind: 'none', name: '', collapseKey: '', prompts }];
+	}
+
+	const kinds: Exclude<GroupKind, 'none'>[] = groupBy === 'statusAndGroups' ? ['status', 'custom'] : [groupBy];
+	// В совмещённом режиме промпты без группы уже видны под своим статусом.
+	const unassignedGroup = groupBy === 'custom' ? [PROMPT_CUSTOM_GROUP_NONE_KEY] : [];
+	return kinds.flatMap(kind => {
+		const buckets: Record<string, PromptConfig[]> = Object.create(null);
+		for (const prompt of prompts) {
+			let names: string[];
+			switch (kind) {
+				case 'status': names = [prompt.status]; break;
+				case 'project': names = prompt.projects.length ? prompt.projects : [noGroupLabel]; break;
+				case 'language': names = prompt.languages.length ? prompt.languages : [noGroupLabel]; break;
+				case 'framework': names = prompt.frameworks.length ? prompt.frameworks : [noGroupLabel]; break;
+				case 'custom':
+					names = prompt.customGroupIds?.length ? prompt.customGroupIds : unassignedGroup;
+					break;
+			}
+			for (const name of names) {
+				(buckets[name] ??= []).push(prompt);
+			}
+		}
+
+		// У проектов, языков и фреймворков ключи-индексы идут по возрастанию, остальные — по первому появлению.
+		const names = Object.keys(buckets);
+		let orderedNames: Iterable<string> = names;
+		if (kind === 'status') {
+			orderedNames = new Set([...PROMPT_STATUS_ORDER, ...names]);
+		} else if (kind === 'custom') {
+			orderedNames = new Set([...customGroups.map(group => group.id), PROMPT_CUSTOM_GROUP_NONE_KEY, ...names]);
+		}
+
+		const sections: SidebarPromptGroup[] = [];
+		for (const name of orderedNames) {
+			const items = buckets[name];
+			if (!items) { continue; }
+			const key = makeSidebarGroupCollapseKey(kind, name);
+			const collapseKey = groupBy === 'statusAndGroups' ? makeSidebarGroupCollapseKey(groupBy, key) : key;
+			sections.push({ kind, name, collapseKey, prompts: items });
+		}
+		return sections;
+	});
+}
 
 export function hasActiveSidebarFilters(filters: FilterState): boolean {
 	return Boolean(

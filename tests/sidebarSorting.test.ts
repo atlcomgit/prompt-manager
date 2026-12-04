@@ -158,12 +158,12 @@ test('compareSidebarPrompts preserves all previous sort fields and stable ties',
 	assert.equal(compareSidebarPrompts(prompts[0], { ...prompts[1], title: 'alpha' }, 'title', 'asc'), 0);
 });
 
-/** Пункт нового способа сортировки доступен и отмечен выбранным в обеих локализациях. */
-test('FilterBar offers both selected task number sorts in Russian and English', () => {
-	for (const [locale, sortField, label] of [
-		['ru', 'taskNumber', 'Номер задачи'], ['en', 'taskNumber', 'Task number'],
-		['ru', 'taskNumberCreatedAt', 'Номер задачи + Дата создания'],
-		['en', 'taskNumberCreatedAt', 'Task number + Creation date'],
+/** Выбранные сортировка и группировка отображаются в обеих локализациях. */
+test('FilterBar shows the selected task number sort and combined grouping in Russian and English', () => {
+	for (const [locale, sortField, label, groupLabel] of [
+		['ru', 'taskNumber', 'Номер задачи', 'Статусы+Группы'], ['en', 'taskNumber', 'Task number', 'Statuses+Groups'],
+		['ru', 'taskNumberCreatedAt', 'Номер задачи + Дата создания', 'Статусы+Группы'],
+		['en', 'taskNumberCreatedAt', 'Task number + Creation date', 'Statuses+Groups'],
 	] as const) {
 		const markup = withLocale(locale, () => renderToStaticMarkup(React.createElement(FilterBar, {
 			mode: 'view-settings',
@@ -173,9 +173,10 @@ test('FilterBar offers both selected task number sorts in Russian and English', 
 			onSortOrderChange: () => {},
 			viewMode: 'compact',
 			onViewModeChange: () => {},
-			groupBy: 'status',
+			groupBy: 'statusAndGroups',
 			onGroupByChange: () => {},
 		})));
 		assert.ok(markup.includes(`<option value="${sortField}" selected="">${label}</option>`));
+		assert.ok(markup.includes(`<option value="statusAndGroups" selected="">${groupLabel}</option>`));
 	}
 });

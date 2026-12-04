@@ -6,6 +6,14 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-12-04
+
+#### Added
+- The prompt sidebar's **Statuses+Groups** mode shows status sections first, followed by assigned custom groups at the same level. Each section collapses independently.
+
+#### Fixed
+- An unrecognized saved grouping now opens the sidebar grouped by status. Project, language, and framework sections retain their previous numeric heading order.
+
 ### 2026-12-01
 
 #### Fixed

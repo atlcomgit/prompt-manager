@@ -11,11 +11,11 @@ import { FilterBar } from './components/FilterBar';
 import { PromptList } from './components/PromptList';
 import { Toolbar } from './components/Toolbar';
 import { PromptHoverPreview } from './PromptHoverPreview';
-import { createDefaultPrompt, createDefaultSidebarState, PROMPT_STATUS_ORDER, PROMPT_CUSTOM_GROUP_NONE_KEY } from '../../types/prompt';
+import { createDefaultPrompt, createDefaultSidebarState, normalizeSidebarGroupBy } from '../../types/prompt';
 import { matchesCreatedAtFilter } from '../../utils/sidebarDateFilter.js';
 import { compareSidebarPrompts } from '../../utils/sidebarSorting.js';
 import {
-  makeSidebarGroupCollapseKey,
+  groupSidebarPrompts,
   resolveEffectiveSidebarCollapsedGroups,
   shouldAutoExpandSidebarGroups,
   toggleSidebarGroupCollapsedState,
@@ -206,7 +206,7 @@ export const SidebarApp: React.FC = () => {
         setSortField(state.sortField || defaultSidebarState.sortField);
         setSortOrder(state.sortOrder || defaultSidebarState.sortOrder);
         setViewMode(state.viewMode || defaultSidebarState.viewMode);
-        setGroupBy(state.groupBy || defaultSidebarState.groupBy);
+        setGroupBy(normalizeSidebarGroupBy(state.groupBy));
         setCollapsedGroups(state.collapsedGroups || {});
         setFilteredCollapsedGroups({});
         setHasHydratedState(true);
@@ -318,73 +318,10 @@ export const SidebarApp: React.FC = () => {
     return result;
   }, [prompts, archivedPrompts, search, statusFilter, createdAtFilter, favoritesOnly, sortField, sortOrder, showOptimisticNewPrompt, optimisticPrompt]);
 
-  // Group prompts
-  const groupedPrompts = useMemo(() => {
-    if (groupBy === 'none') {
-      return { '': filteredPrompts };
-    }
-
-    const groups: Record<string, PromptConfig[]> = {};
-    for (const p of filteredPrompts) {
-      let keys: string[] = [];
-      switch (groupBy) {
-        case 'status':
-          keys = [p.status];
-          break;
-        case 'project':
-          keys = p.projects.length > 0 ? p.projects : [t('filter.noGroup')];
-          break;
-        case 'language':
-          keys = p.languages.length > 0 ? p.languages : [t('filter.noGroup')];
-          break;
-        case 'framework':
-          keys = p.frameworks.length > 0 ? p.frameworks : [t('filter.noGroup')];
-          break;
-        case 'custom':
-          keys = (p.customGroupIds && p.customGroupIds.length > 0)
-            ? p.customGroupIds
-            : [PROMPT_CUSTOM_GROUP_NONE_KEY];
-          break;
-      }
-      for (const key of keys) {
-        if (!groups[key]) { groups[key] = []; }
-        groups[key].push(p);
-      }
-    }
-
-    let orderedGroups = groups;
-    if (groupBy === 'status') {
-      orderedGroups = {};
-      for (const status of PROMPT_STATUS_ORDER) {
-        if (groups[status]) {
-          orderedGroups[status] = groups[status];
-        }
-      }
-      for (const [groupName, groupPrompts] of Object.entries(groups)) {
-        if (!(groupName in orderedGroups)) {
-          orderedGroups[groupName] = groupPrompts;
-        }
-      }
-    } else if (groupBy === 'custom') {
-      orderedGroups = {};
-      for (const customGroup of customGroups) {
-        if (groups[customGroup.id]) {
-          orderedGroups[customGroup.id] = groups[customGroup.id];
-        }
-      }
-      // Fallback bucket for prompts that don't belong to any custom group
-      if (groups[PROMPT_CUSTOM_GROUP_NONE_KEY]) {
-        orderedGroups[PROMPT_CUSTOM_GROUP_NONE_KEY] = groups[PROMPT_CUSTOM_GROUP_NONE_KEY];
-      }
-      // Прокидываем остатки (например, удалённые группы, на которые ещё ссылается промпт)
-      for (const [groupName, groupPrompts] of Object.entries(groups)) {
-        if (!(groupName in orderedGroups)) {
-          orderedGroups[groupName] = groupPrompts;
-        }
-      }
-    }
-    return orderedGroups;
-  }, [filteredPrompts, groupBy, customGroups]);
+  const groupedPrompts = useMemo(
+    () => groupSidebarPrompts(filteredPrompts, groupBy, customGroups, t('filter.noGroup')),
+    [filteredPrompts, groupBy, customGroups, t],
+  );
 
   const handleOpenPrompt = (id: string) => {
     const matchingPrompt = [...prompts, ...archivedPrompts].find(prompt => prompt.id === id) || null;
@@ -448,9 +385,7 @@ export const SidebarApp: React.FC = () => {
     vscode.postMessage({ type: 'updatePromptStatus', id, status });
   };
 
-  const handleToggleGroup = (name: string) => {
-    const collapseKey = makeSidebarGroupCollapseKey(groupBy, name);
-
+  const handleToggleGroup = (collapseKey: string) => {
     if (shouldAutoExpandGroups) {
       setFilteredCollapsedGroups(prev => toggleSidebarGroupCollapsedState(prev, collapseKey));
       return;
@@ -508,7 +443,6 @@ export const SidebarApp: React.FC = () => {
         <PromptHoverPreview prompts={filteredPrompts}>
           <PromptList
             groups={groupedPrompts}
-            groupBy={groupBy}
             viewMode={viewMode}
             collapsedGroups={effectiveCollapsedGroups}
             selectedId={selectedId}

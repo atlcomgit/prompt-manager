@@ -61,6 +61,7 @@ export const FilterBar: React.FC<Props> = (props) => {
   const GROUP_OPTIONS: { value: GroupBy; label: string }[] = [
     { value: 'none', label: t('filter.noGroup') },
     { value: 'status', label: t('filter.byStatus') },
+    { value: 'statusAndGroups', label: t('filter.byStatusAndGroups') },
     { value: 'project', label: t('filter.byProject') },
     { value: 'language', label: t('filter.byLanguage') },
     { value: 'framework', label: t('filter.byFramework') },

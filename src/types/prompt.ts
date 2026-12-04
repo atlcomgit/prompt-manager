@@ -691,8 +691,15 @@ export type SortOrder = 'asc' | 'desc';
 /** Sidebar list view options */
 export type SidebarViewMode = 'detailed' | 'compact';
 
-/** Sidebar group options */
-export type GroupBy = 'none' | 'status' | 'project' | 'language' | 'framework' | 'custom';
+/** Допустимые значения группировки в сохранённых настройках списка. */
+const SIDEBAR_GROUPING_MODES = ['none', 'status', 'project', 'language', 'framework', 'custom', 'statusAndGroups'] as const;
+export type GroupBy = typeof SIDEBAR_GROUPING_MODES[number];
+const DEFAULT_SIDEBAR_GROUP_BY: GroupBy = 'status';
+
+/** Хост и webview одинаково восстанавливают выбор, в том числе из настроек другой версии. */
+export function normalizeSidebarGroupBy(value: unknown): GroupBy {
+	return SIDEBAR_GROUPING_MODES.find(mode => mode === value) ?? DEFAULT_SIDEBAR_GROUP_BY;
+}
 
 /** Sidebar created-at period filter */
 export type CreatedAtFilter =
@@ -733,7 +740,8 @@ export interface SidebarState {
 	panelWidth: number;
 }
 
-type PartialSidebarState = Partial<Omit<SidebarState, 'filters'>> & {
+type PartialSidebarState = Partial<Omit<SidebarState, 'filters' | 'groupBy'>> & {
+	groupBy?: unknown;
 	filters?: Partial<FilterState>;
 };
 
@@ -754,7 +762,7 @@ export function createDefaultSidebarState(): SidebarState {
 		sortField: 'taskNumberCreatedAt',
 		sortOrder: 'asc',
 		viewMode: 'compact',
-		groupBy: 'status',
+		groupBy: DEFAULT_SIDEBAR_GROUP_BY,
 		collapsedGroups: {},
 		panelWidth: 300,
 	};
@@ -770,6 +778,7 @@ export function normalizeSidebarState(state?: PartialSidebarState | null): Sideb
 	return {
 		...defaults,
 		...state,
+		groupBy: normalizeSidebarGroupBy(state.groupBy),
 		filters: {
 			...defaults.filters,
 			...(state.filters || {}),

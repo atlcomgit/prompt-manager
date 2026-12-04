@@ -1,16 +1,16 @@
 import React, { useMemo } from 'react';
-import type { GroupBy, PromptConfig, PromptCustomGroup, PromptStatus, SidebarViewMode } from '../../../types/prompt';
+import type { PromptConfig, PromptCustomGroup, PromptStatus, SidebarViewMode } from '../../../types/prompt';
 import { PROMPT_CUSTOM_GROUP_NONE_KEY } from '../../../types/prompt';
 import { resolveReadableTextColor } from '../../../utils/colorContrast.js';
 import { resolveSharedCompactTaskColumnTrack } from '../../../utils/sidebarCompactLayout.js';
 import { isSidebarPromptActivityActive } from '../../../utils/sidebarPromptActivity.js';
-import { makeSidebarGroupCollapseKey } from '../../../utils/sidebarGrouping.js';
+import type { SidebarPromptGroup } from '../../../utils/sidebarGrouping.js';
+import { getPromptStatusTranslationKey } from '../../shared/promptStatus';
 import { PromptItem } from './PromptItem';
 import { useT } from '../../shared/i18n';
 
 interface Props {
-  groups: Record<string, PromptConfig[]>;
-  groupBy: GroupBy;
+  groups: SidebarPromptGroup[];
   viewMode: SidebarViewMode;
   collapsedGroups: Record<string, boolean>;
   selectedId: string | null;
@@ -18,7 +18,7 @@ interface Props {
   aiEnrichmentPromptKeys?: string[];
   isLoading?: boolean;
   customGroups?: PromptCustomGroup[];
-  onToggleGroup: (name: string) => void;
+  onToggleGroup: (collapseKey: string) => void;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
   onDuplicate: (id: string) => void;
@@ -29,7 +29,6 @@ interface Props {
 
 export const PromptList: React.FC<Props> = ({
   groups,
-  groupBy,
   viewMode,
   collapsedGroups,
   selectedId,
@@ -46,81 +45,25 @@ export const PromptList: React.FC<Props> = ({
   onUpdateStatus,
 }) => {
   const t = useT();
-  const groupNames = Object.keys(groups);
-  const hasGroups = !(groupNames.length === 1 && groupNames[0] === '');
-  const isPromptBusy = (prompt: PromptConfig): boolean => (
-    isSidebarPromptActivityActive(prompt, savingPromptKeys)
-    || isSidebarPromptActivityActive(prompt, aiEnrichmentPromptKeys)
-  );
+  const customGroupsById = useMemo(() => new Map(customGroups.map(group => [group.id, group])), [customGroups]);
   const compactTaskColumnTrack = useMemo(() => {
-    if (viewMode !== 'compact') {
-      return undefined;
+    if (viewMode !== 'compact') { return undefined; }
+    const taskNumbers = groups.flatMap(group => (
+      collapsedGroups[group.collapseKey] ? [] : group.prompts.map(prompt => prompt.taskNumber)
+    ));
+    return resolveSharedCompactTaskColumnTrack(taskNumbers);
+  }, [collapsedGroups, groups, viewMode]);
+
+  const getGroupDisplayName = ({ kind, name }: SidebarPromptGroup): string => {
+    if (kind === 'custom') {
+      if (name === PROMPT_CUSTOM_GROUP_NONE_KEY) { return t('filter.customGroupNone'); }
+      return customGroupsById.get(name)?.name ?? t('filter.customGroupMissing');
     }
-
-    const visiblePrompts = hasGroups
-      ? groupNames.flatMap(name => (
-        collapsedGroups[makeSidebarGroupCollapseKey(groupBy, name)] ? [] : (groups[name] || [])
-      ))
-      : (groups[''] || []);
-
-    return resolveSharedCompactTaskColumnTrack(visiblePrompts.map(prompt => prompt.taskNumber));
-  }, [collapsedGroups, groupBy, groupNames, groups, hasGroups, viewMode]);
-
-  const getGroupDisplayName = (name: string): string => {
-    if (groupBy === 'custom') {
-      if (name === PROMPT_CUSTOM_GROUP_NONE_KEY) {
-        return t('filter.customGroupNone');
-      }
-      const customGroup = customGroups.find(group => group.id === name);
-      if (customGroup) {
-        return customGroup.name;
-      }
-      return t('filter.customGroupMissing');
+    if (kind === 'status') {
+      const key = getPromptStatusTranslationKey(name as PromptStatus);
+      return key ? t(key) : name;
     }
-
-    if (groupBy !== 'status') {
-      return name;
-    }
-
-    switch (name as PromptStatus) {
-      case 'draft':
-        return t('status.draft');
-      case 'in-progress':
-        return t('status.inProgress');
-      case 'stopped':
-        return t('status.stopped');
-      case 'cancelled':
-        return t('status.cancelled');
-      case 'completed':
-        return t('status.completed');
-      case 'report':
-        return t('status.report');
-      case 'review':
-        return t('status.review');
-      case 'closed':
-        return t('status.closed');
-      default:
-        return name;
-    }
-  };
-
-  // Для пользовательских групп красим только текст заголовка, не меняя badge и фон секции.
-  const getGroupDisplayColor = (name: string): string | undefined => {
-    if (groupBy !== 'custom' || name === PROMPT_CUSTOM_GROUP_NONE_KEY) {
-      return undefined;
-    }
-
-    return customGroups.find(group => group.id === name)?.color || undefined;
-  };
-
-  // Для цветных пользовательских групп выбираем белый или чёрный текст по контрасту.
-  const getGroupReadableTextColor = (name: string): string | undefined => {
-    const backgroundColor = getGroupDisplayColor(name);
-    if (!backgroundColor) {
-      return undefined;
-    }
-
-    return resolveReadableTextColor(backgroundColor);
+    return name;
   };
 
   if (isLoading) {
@@ -131,7 +74,7 @@ export const PromptList: React.FC<Props> = ({
     );
   }
 
-  if (groupNames.length === 0 || (groupNames.length === 1 && groups['']?.length === 0)) {
+  if (groups.length === 0) {
     return (
       <div style={styles.empty}>
         <p>{t('sidebar.noPrompts')}</p>
@@ -140,34 +83,31 @@ export const PromptList: React.FC<Props> = ({
     );
   }
 
-  if (!hasGroups) {
-    return (
-      <div style={styles.list}>
-        {groups[''].map(p => (
-          <PromptItem
-            key={p.id}
-            prompt={p}
-            viewMode={viewMode}
-            compactTaskColumnTrack={compactTaskColumnTrack}
-            isSelected={p.id === selectedId}
-            isBusy={isPromptBusy(p)}
-            onOpen={onOpen}
-            onDelete={onDelete}
-            onDuplicate={onDuplicate}
-            onToggleFavorite={onToggleFavorite}
-            onExport={onExport}
-            onUpdateStatus={onUpdateStatus}
-          />
-        ))}
-      </div>
-    );
-  }
+  const renderPrompt = (prompt: PromptConfig) => (
+    <PromptItem
+      key={prompt.id}
+      prompt={prompt}
+      viewMode={viewMode}
+      compactTaskColumnTrack={compactTaskColumnTrack}
+      isSelected={prompt.id === selectedId}
+      isBusy={isSidebarPromptActivityActive(prompt, savingPromptKeys)
+        || isSidebarPromptActivityActive(prompt, aiEnrichmentPromptKeys)}
+      onOpen={onOpen}
+      onDelete={onDelete}
+      onDuplicate={onDuplicate}
+      onToggleFavorite={onToggleFavorite}
+      onExport={onExport}
+      onUpdateStatus={onUpdateStatus}
+    />
+  );
 
   return (
     <div style={styles.list}>
-      {groupNames.map(name => {
-        const groupBackgroundColor = getGroupDisplayColor(name);
-        const groupTextColor = getGroupReadableTextColor(name);
+      {groups.map(group => {
+        if (group.kind === 'none') { return group.prompts.map(renderPrompt); }
+        const collapsed = Boolean(collapsedGroups[group.collapseKey]);
+        const groupBackgroundColor = group.kind === 'custom' ? customGroupsById.get(group.name)?.color : undefined;
+        const groupTextColor = groupBackgroundColor ? resolveReadableTextColor(groupBackgroundColor) : undefined;
         const groupHeaderStyle = {
           ...styles.groupHeader,
           ...(groupBackgroundColor ? { background: groupBackgroundColor } : {}),
@@ -183,33 +123,19 @@ export const PromptList: React.FC<Props> = ({
         };
 
         return (
-          <div key={name}>
+          <div key={group.collapseKey}>
             <button
               style={groupHeaderStyle}
-              onClick={() => onToggleGroup(name)}
+              aria-expanded={!collapsed}
+              onClick={() => onToggleGroup(group.collapseKey)}
             >
-              <span>{collapsedGroups[makeSidebarGroupCollapseKey(groupBy, name)] ? '▸' : '▾'}</span>
+              <span>{collapsed ? '▸' : '▾'}</span>
               <span style={styles.groupName}>
-                {getGroupDisplayName(name)}
+                {getGroupDisplayName(group)}
               </span>
-              <span style={groupCountStyle}>{groups[name].length}</span>
+              <span style={groupCountStyle}>{group.prompts.length}</span>
             </button>
-            {!collapsedGroups[makeSidebarGroupCollapseKey(groupBy, name)] && groups[name].map(p => (
-              <PromptItem
-                key={p.id}
-                prompt={p}
-                viewMode={viewMode}
-                compactTaskColumnTrack={compactTaskColumnTrack}
-                isSelected={p.id === selectedId}
-                isBusy={isPromptBusy(p)}
-                onOpen={onOpen}
-                onDelete={onDelete}
-                onDuplicate={onDuplicate}
-                onToggleFavorite={onToggleFavorite}
-                onExport={onExport}
-                onUpdateStatus={onUpdateStatus}
-              />
-            ))}
+            {!collapsed && group.prompts.map(renderPrompt)}
           </div>
         );
       })}

@@ -3469,12 +3469,13 @@ test('PromptDashboardService keeps branch-switch errors on the matching project 
 	}
 });
 
-test('PromptDashboardService posts a quick local preview while AI review is still running', async () => {
+test('PromptDashboardService posts a quick local preview while AI review is still running', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const postedMessages: any[] = [];
 	const workspaceFolders = new Map([
 		['api', '/workspace/api'],
 	]);
-	const pendingAnalysis = new Promise<string>(() => undefined);
+	const finalReview = 'Итоговый обзор изменений';
 	const service = new PromptDashboardService(
 		{
 			listPrompts: async () => [],
@@ -3538,22 +3539,16 @@ test('PromptDashboardService posts a quick local preview while AI review is stil
 			getCommitChangedFiles: async () => [],
 		} as any,
 		{
-			analyzePromptDashboardReview: async () => pendingAnalysis,
+			analyzePromptDashboardReview: async () => {
+				// Пока ответ модели ожидается, срабатывает штатный таймер локального предпросмотра.
+				t.mock.timers.runAll();
+				return finalReview;
+			},
 		} as any,
 	);
 
-	(service as any).resolvePromptDashboardAnalysisPreviewDelayMs = () => 0;
-	(service as any).activeScope = {
-		promptId: 'task-107',
-		promptUuid: 'uuid-107',
-		projectNames: ['api'],
-		selectedProjectNames: ['api'],
-		promptBranch: 'feature/task-107',
-		trackedBranch: 'main',
-		trackedBranchesByProject: { api: 'main' },
-		model: 'copilot:gpt-5',
-	};
-	void service.analyzeParallelReview(
+	t.after(() => service.dispose());
+	await service.analyzeParallelReview(
 		createPrompt({ projects: ['api'] }),
 		(message) => {
 			postedMessages.push(message);
@@ -3561,15 +3556,11 @@ test('PromptDashboardService posts a quick local preview while AI review is stil
 		'req-preview',
 	);
 
-	await new Promise(resolve => setTimeout(resolve, 20));
-
 	const analysisMessages = postedMessages.filter(message => message?.type === 'promptDashboardAnalysis');
-	assert.equal(analysisMessages.length >= 2, true);
-	assert.equal(analysisMessages[0]?.analysis?.status, 'running');
+	assert.deepEqual(analysisMessages.map(message => message.analysis.status), ['running', 'running', 'completed']);
 	assert.equal(analysisMessages[0]?.analysis?.content, '');
-	assert.equal(analysisMessages[1]?.analysis?.status, 'running');
 	assert.match(String(analysisMessages[1]?.analysis?.content || ''), /Быстрый локальный вывод|Что происходит/);
-	service.dispose();
+	assert.equal(analysisMessages[2].analysis.content, finalReview);
 });
 
 test('PromptDashboardService refreshProjectsWidget uses lightweight branch-reactive refresh after git changes', async () => {

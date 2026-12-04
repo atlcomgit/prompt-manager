@@ -10,8 +10,9 @@ const now = Date.parse('2026-11-19T06:00:00.000Z');
 const sample: CopilotUsageData = {
     used: 0,
     limit: 300,
-    periodStart: '2026-11-01T00:00:00.000Z',
-    periodEnd: '2026-11-30T00:00:00.000Z',
+    // CopilotUsageService сохраняет границы месяца по местному времени.
+    periodStart: new Date('2026-11-01T00:00:00').toISOString(),
+    periodEnd: new Date('2026-11-30T00:00:00').toISOString(),
     lastUpdated: '2026-11-19T05:45:00.000Z',
     avgPerDay: 0,
     authenticated: true,
@@ -54,7 +55,7 @@ test('Copilot credits distinguish unavailable, estimated, stale and expired usag
 test('Copilot credits UI shows an accessible used-credit bar and does not invent quota when unavailable', () => {
     const credits = buildCopilotCreditsSnapshot(sample, now);
     assert.ok(credits);
-    const markup = renderToStaticMarkup(<CopilotCreditsProgress credits={credits} switching={false} />);
+    const markup = renderToStaticMarkup(<CopilotCreditsProgress credits={credits} switching={false} now={now} />);
     assert.match(markup, /Кредиты/);
     assert.match(markup, /0%/);
     assert.match(markup, /использовано/);
@@ -64,20 +65,20 @@ test('Copilot credits UI shows an accessible used-credit bar and does not invent
     assert.match(markup, /Ориентир возобновления/);
 
     const inferred = buildCopilotCreditsSnapshot({ ...sample, used: 50, limit: 100, source: 'local' }, now);
-    const inferredMarkup = renderToStaticMarkup(<CopilotCreditsProgress credits={inferred} switching={false} />);
+    const inferredMarkup = renderToStaticMarkup(<CopilotCreditsProgress credits={inferred} switching={false} now={now} />);
     assert.match(inferredMarkup, /50%/);
     assert.match(inferredMarkup, /расчётные данные/);
 
-    const switching = renderToStaticMarkup(<CopilotCreditsProgress credits={credits} switching={true} />);
+    const switching = renderToStaticMarkup(<CopilotCreditsProgress credits={credits} switching={true} now={now} />);
     assert.match(switching, /Переключаем аккаунт/);
     assert.doesNotMatch(switching, /role="progressbar"/);
 
-    const noData = renderToStaticMarkup(<CopilotCreditsProgress credits={null} switching={false} />);
+    const noData = renderToStaticMarkup(<CopilotCreditsProgress credits={null} switching={false} now={now} />);
     assert.match(noData, /Данные о кредитах пока недоступны/);
     assert.doesNotMatch(noData, /role="progressbar"/);
 
     const expired = buildCopilotCreditsSnapshot({ ...sample, periodStart: '2026-09-01T00:00:00.000Z' }, now);
-    const expiredMarkup = renderToStaticMarkup(<CopilotCreditsProgress credits={expired} switching={false} />);
+    const expiredMarkup = renderToStaticMarkup(<CopilotCreditsProgress credits={expired} switching={false} now={now} />);
     assert.match(expiredMarkup, /Период завершился/);
     assert.doesNotMatch(expiredMarkup, /role="progressbar"/);
 });

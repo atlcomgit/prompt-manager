@@ -1500,6 +1500,20 @@ export class EditorPanelManager {
 		return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
 	}
 
+	/** Короткое имя для шапки: сохранённая область называется по её файлу, в том числе в Tunnel. */
+	private getPromptHeaderWorkspaceName(): string {
+		const { workspaceFile, workspaceFolders, name } = vscode.workspace;
+		if (!workspaceFile) {
+			return workspaceFolders?.[0]?.name ?? name ?? '';
+		}
+
+		const suffix = '.code-workspace';
+		if (workspaceFile.scheme !== 'untitled' && workspaceFile.path.toLowerCase().endsWith(suffix)) {
+			return path.posix.basename(workspaceFile.path).slice(0, -suffix.length);
+		}
+		return name ?? '';
+	}
+
 	private toStoredContextFileReference(filePath: string): string {
 		const workspaceRoot = this.getWorkspaceRootPath();
 		const normalizedFsPath = path.normalize(filePath);
@@ -9284,6 +9298,7 @@ export class EditorPanelManager {
 				__PROMPT_DASHBOARD_SECTION_ORDER__: sectionOrder,
 				__PROMPT_DASHBOARD_LAYOUTS__: promptDashboardLayouts,
 				__PROMPT_EDITOR_LAYOUT__: this.stateService.getPromptEditorLayout(),
+				__PROMPT_WORKSPACE_NAME__: this.getPromptHeaderWorkspaceName(),
 				__PROMPT_DASHBOARD_PREFERENCES__: this.stateService.getPromptDashboardPreferences(),
 			},
 		);

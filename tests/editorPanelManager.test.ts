@@ -32,6 +32,13 @@ let vscodeDashboardEditorLayout: unknown;
 const vscodeTextDocuments: any[] = [];
 const vscodeTextDocumentChangeListeners = new Set<(event: { document: any }) => void>();
 const vscodeWorkspaceFiles = new Map<string, string>();
+/** Описание окна доступно всем экземплярам mock API, которые создаёт загрузчик модулей. */
+const defaultEditorWorkspace = { workspaceFolders: [{ name: 'workspace', uri: { fsPath: '/tmp/workspace' } }] };
+let editorWorkspace: {
+	name?: string;
+	workspaceFile?: { scheme: string; path: string };
+	workspaceFolders?: Array<{ name: string; uri: { fsPath: string } }>;
+} = defaultEditorWorkspace;
 /** Для файловой проверки менеджер и хранилище читают один и тот же отчёт. */
 let editorFixtureRoot: string | undefined;
 /** Имитирует недоступность резервного редактора независимо от записи файлов. */
@@ -488,7 +495,9 @@ function createVsCodeMock() {
 			},
 		},
 		workspace: {
-			workspaceFolders: [{ uri: { fsPath: '/tmp/workspace' } }],
+			get workspaceFolders() { return editorWorkspace.workspaceFolders; },
+			get workspaceFile() { return editorWorkspace.workspaceFile; },
+			get name() { return editorWorkspace.name; },
 			textDocuments: vscodeTextDocuments,
 			openTextDocument: async (input?: { content?: string; language?: string; fsPath?: string; toString?: () => string } | string) => {
 				if (typeof input === 'object' && input.language === 'json' && rejectUntitledRecovery) { throw new Error('Editor unavailable'); }
@@ -1816,6 +1825,35 @@ test('revivePromptEditorPanel adopts the restored singleton tab without creating
 	const promptEditorTabs = vscodeTabs.filter(tab => tab.input?.viewType === 'mainThreadWebview-promptManager.editor');
 	assert.equal(promptEditorTabs.length, 1);
 	revivedPanel.dispose();
+});
+
+/** Шапка получает имя окна до ready, независимо от выбранного проекта и локализованного суффикса. */
+test('prompt editor boot includes the short workspace name', async () => {
+	const folders = ['api', 'web'].map(name => ({ name, uri: { fsPath: '/projects/' + name } }));
+	const saved = { name: 'My.App (Рабочая область)', workspaceFolders: folders };
+	const cases: Array<[typeof editorWorkspace, string]> = [
+		[{ ...saved, workspaceFile: { scheme: 'vscode-remote', path: '/work/My.App.code-workspace' } }, 'My.App'],
+		[{ name: 'api [SSH]', workspaceFolders: [folders[0]] }, 'api'],
+		// У корня файловой системы имя папки пустое, хотя VS Code даёт рабочей области имя «/».
+		[{ name: '/', workspaceFolders: [{ name: '', uri: { fsPath: '/' } }] }, ''],
+		[{ workspaceFile: { scheme: 'untitled', path: '123' }, workspaceFolders: folders, name: 'Без названия' }, 'Без названия'],
+		[{}, ''],
+	];
+	for (const [workspace, expected] of cases) {
+		resetVsCodeCommandMock();
+		const { manager } = await createManager({ initialPrompt: createPrompt({ projects: ['web'] }) });
+		editorWorkspace = workspace;
+		try {
+			await manager.openPrompt('prompt-a');
+			const panel = vscodeCreatedWebviewPanels[0];
+			const globals = panel.webview.html.match(/Object\.assign\(window, (\{[^\n]+\})\);/);
+			assert.ok(globals);
+			assert.equal(JSON.parse(globals[1]).__PROMPT_WORKSPACE_NAME__, expected);
+		} finally {
+			manager.disposeAll();
+			editorWorkspace = defaultEditorWorkspace;
+		}
+	}
 });
 
 test('ready posts prompt before slow ready hydration messages', async () => {

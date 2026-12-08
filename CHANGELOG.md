@@ -6,6 +6,11 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-12-08
+
+#### Added
+- В шапке страницы промпта перед номером и названием задачи отображается имя рабочей области заглавными буквами, например `EXT | 175 | Название` (#175).
+
 ### 2026-12-04
 
 #### Added

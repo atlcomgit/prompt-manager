@@ -9,6 +9,7 @@ type TestStorage = Pick<Storage, 'clear' | 'getItem' | 'key' | 'removeItem' | 's
 type TestWindow = Window & {
 	__LOCALE__?: string;
 	__WEBVIEW_BOOT_ID__?: string;
+	__PROMPT_WORKSPACE_NAME__?: string;
 	__PROMPT_DASHBOARD_COLLAPSED_SECTIONS__?: Record<string, unknown>;
 	__PROMPT_DASHBOARD_SECTION_ORDER__?: string[];
 	innerWidth?: number;
@@ -133,6 +134,38 @@ test('EditorApp renders the initial prompt page without throwing', async () => {
 		assert.match(markup, /<option value="kilo">Kilo Code<\/option>/);
 		assert.match(markup, /<option value="codex">OpenAI Codex<\/option>/);
 		assert.match(markup, /<option value="claude">Claude Code<\/option>/);
+	});
+});
+
+/** Проверяет видимую строку шапки, включая старые промпты и пустой черновик. */
+test('prompt header uppercases only the workspace and skips empty parts', async context => {
+	await withEditorAppEnvironment(EditorApp => {
+		const promptModule = require('../src/types/prompt.js') as typeof import('../src/types/prompt.js');
+		const prompt = promptModule.createDefaultPrompt();
+		context.mock.method(promptModule, 'createDefaultPrompt', () => prompt);
+		const testWindow = window as TestWindow;
+		const cases = [
+			['ext', '175', 'Моя задача', 'EXT | 175 | Моя задача'],
+			[' MyApp ', 'tre-007', 'CamelCase', 'MYAPP | tre-007 | CamelCase'],
+			['ext', '', 'Без номера', 'EXT | Без номера'],
+			['ext', '007', '', 'EXT | 007'],
+			['ext', '', '', 'EXT | old-prompt'],
+			['', '175', 'Название', '175 | Название'],
+		];
+		try {
+			for (const [workspace, taskNumber, title, expected] of cases) {
+				testWindow.__PROMPT_WORKSPACE_NAME__ = workspace;
+				Object.assign(prompt, { id: 'old-prompt', taskNumber, title });
+				const html = renderToStaticMarkup(React.createElement(EditorApp));
+				assert.equal(html.match(/<h2 class="pm-editor-title"[^>]*>([^<]*)<\/h2>/)?.[1], expected);
+			}
+			Object.assign(prompt, { id: '', taskNumber: '', title: '' });
+			testWindow.__PROMPT_WORKSPACE_NAME__ = 'ext';
+			const html = renderToStaticMarkup(React.createElement(EditorApp));
+			assert.ok(html.includes('>EXT | New Prompt</h2>'));
+		} finally {
+			delete testWindow.__PROMPT_WORKSPACE_NAME__;
+		}
 	});
 });
 

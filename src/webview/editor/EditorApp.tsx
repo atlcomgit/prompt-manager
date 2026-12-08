@@ -137,6 +137,8 @@ export { shouldDeferReportAutosave, shouldPreserveLocalReportOnSave };
 const vscode = getVsCodeApi();
 type EditorBootWindow = Window & {
   __WEBVIEW_BOOT_ID__?: string;
+  /** Имя области окна для шапки всех открываемых в нём промптов. */
+  __PROMPT_WORKSPACE_NAME__?: string;
   __PROMPT_EDITOR_LAYOUT__?: PromptEditorLayout;
   __PROMPT_DASHBOARD_COLLAPSED_SECTIONS__?: PromptDashboardCollapsedSections;
   __PROMPT_DASHBOARD_SECTION_ORDER__?: PromptDashboardSectionOrder;
@@ -1348,14 +1350,16 @@ export const EditorApp: React.FC = () => {
     prompt.updatedAt,
     promptDashboardRefreshVersion,
   ]);
+  const workspaceName = (window as EditorBootWindow).__PROMPT_WORKSPACE_NAME__;
   const promptHeaderTitle = useMemo(() => {
     const taskNumber = (prompt.taskNumber || '').trim();
     const title = (prompt.title || '').trim();
     const fallbackTitle = title || (prompt.id || '').trim() || t('editor.newPrompt');
-    return taskNumber && title
+    const promptLabel = taskNumber && title
       ? `${taskNumber} | ${title}`
       : taskNumber || fallbackTitle;
-  }, [prompt.id, prompt.taskNumber, prompt.title, t]);
+    return [workspaceName?.trim().toUpperCase(), promptLabel].filter(Boolean).join(' | ');
+  }, [workspaceName, prompt.id, prompt.taskNumber, prompt.title, t]);
   const editorProgressMode = resolveEditorProgressMode({
     isSaving,
     isStartingChat,

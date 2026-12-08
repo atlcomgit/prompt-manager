@@ -38,7 +38,7 @@ export function reconcileSidebarPromptSavingSelection(
 	const savingPromptUuid = (savingPrompt.promptUuid || '').trim() || null;
 
 	// Capture the stable UUID for the optimistic "__new__" row as soon as host saving begins.
-	if (selectedId === '__new__' && savingId === '__new__' && savingPromptUuid) {
+	if (selectedId === '__new__' && !selectedPromptUuid && savingId === '__new__' && savingPromptUuid) {
 		return {
 			selectedId,
 			selectedPromptUuid: savingPromptUuid,

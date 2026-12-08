@@ -6,6 +6,7 @@ import { getPromptHoverPosition } from '../../../utils/promptHoverPreview';
 import { useT } from '../../shared/i18n';
 import { getPromptStatusLabel, PROMPT_STATUS_COLORS } from '../../shared/promptStatus';
 import { renderPromptHoverMarkdown } from '../promptHoverMarkdown';
+import { getSidebarPromptTitle } from '../promptDisplayTitle';
 
 /** Общий адрес немодальной области для связи со строкой и перехода с клавиатуры. */
 export const PROMPT_HOVER_CARD_ID = 'pm-prompt-hover-preview';
@@ -99,7 +100,7 @@ export const PromptHoverCard: React.FC<Props> = ({ prompt, anchor, result, onEnt
         </span>
       </div>
       <div className="pm-hover-body">
-        <h2 className="pm-hover-title">{prompt.title || prompt.id}</h2>
+        <h2 className="pm-hover-title">{getSidebarPromptTitle(prompt, t('sidebar.untitled'))}</h2>
         {!result ? <p className="pm-hover-notice" role="status">{t('sidebar.previewLoading')}</p>
           : result.state !== 'ready' ? <p className="pm-hover-notice" role="status">
             {t(result.state === 'missing' ? 'sidebar.previewMissing' : 'sidebar.previewError')}

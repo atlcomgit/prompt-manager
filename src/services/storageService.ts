@@ -139,6 +139,7 @@ export class StorageService implements vscode.Disposable {
 	private readonly EXTERNAL_CONFIG_CHANGE_DEBOUNCE_MS = 120;
 
 	private _listCache: PromptConfig[] | null = null;
+	private readonly verifiedConfigFiles = new WeakMap<PromptConfig, string>();
 	/** Версия изменений защищает публикацию сканирования; тесты: storageServiceContextFiles.test.ts. */
 	private listCacheRevision = 0;
 	/** Одна начальная загрузка не перезаписывает изменения параллельного обработчика. */
@@ -217,12 +218,53 @@ export class StorageService implements vscode.Disposable {
 		return path.join(this.storageDir, this.CACHE_FILE);
 	}
 
+	/** Сверяем UUID и версию config.json: папку с прежним именем мог занять другой промпт. */
+	private async reconcileCachedPromptFolders(prompts: PromptConfig[]): Promise<PromptConfig[]> {
+		const entries = await fs.promises.readdir(this.storageDir, { withFileTypes: true });
+		const folders = new Set(entries.filter(entry => entry.isDirectory() && !this.isReservedPromptDirName(entry.name))
+			.map(entry => entry.name));
+		const cached = new Map(prompts.filter(p => folders.has(p.id)).map(p => [p.id, p]));
+		const ids = [...cached.keys(), ...[...folders].filter(id => !cached.has(id))];
+		const verified: PromptConfig[] = [];
+		for (let i = 0; i < ids.length; i += 32) {
+			const batch = await Promise.all(ids.slice(i, i + 32).map(id => this.verifyCachedPrompt(id, cached.get(id))));
+			for (const config of batch) { if (config) { verified.push(config); } }
+		}
+		return verified.length === prompts.length && verified.every((p, i) => p === prompts[i]) ? prompts : verified;
+	}
+
+	/** Для уже проверенной строки достаточно метаданных файла; замена или запись требует проверки содержимого. */
+	private async verifyCachedPrompt(id: string, previous?: PromptConfig): Promise<PromptConfig | null> {
+		const dir = this.promptDir(id, false);
+		const file = path.join(dir, this.CONFIG_FILE_NAME);
+		try {
+			const stat = await fs.promises.stat(file, { bigint: true });
+			const stamp = `${stat.dev}/${stat.ino}/${stat.ctimeNs}/${stat.mtimeNs}/${stat.size}`;
+			if (previous && this.verifiedConfigFiles.get(previous) === stamp) { return previous; }
+			if (previous) {
+				const config = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+				if (!config || typeof config !== 'object' || Array.isArray(config)) { return null; }
+				if ((config.promptUuid || legacyPromptUuid(dir)) === previous.promptUuid
+					&& config.updatedAt === previous.updatedAt && config.title === previous.title) {
+					this.verifiedConfigFiles.set(previous, stamp);
+					return previous;
+				}
+			}
+			const current = await this.readConfig(id, undefined, false);
+			if (current) { this.verifiedConfigFiles.set(current, stamp); }
+			return current;
+		} catch (error) {
+			if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') { return null; }
+			throw error;
+		}
+	}
+
 	private async readListCache(): Promise<PromptConfig[] | null> {
 		try {
 			const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(this.cacheFilePath));
 			const parsed = JSON.parse(Buffer.from(raw).toString('utf-8'));
 			if (!Array.isArray(parsed)) { return null; }
-			return parsed as PromptConfig[];
+			return await this.reconcileCachedPromptFolders(parsed).catch(() => parsed);
 		} catch {
 			return null;
 		}
@@ -280,19 +322,26 @@ export class StorageService implements vscode.Disposable {
 	/** Заменяет кеш целым JSON, пропуская вытесненные записи; тесты: storageServiceContextFiles.test.ts. */
 	private writeListCacheFile(prompts: PromptConfig[]): Promise<void> {
 		const version = ++this.listCacheWriteVersion;
-		const contents = JSON.stringify(prompts, null, 2);
-		const task = this.listCacheWriteQueue.then(async () => {
+		const sharedKey = path.join(path.dirname(this.storageDir), '.prompt-manager-list-index');
+		const task = this.listCacheWriteQueue.then(() => this.withStorageLock(sharedKey, async assertOwner => {
 			if (version !== this.listCacheWriteVersion) { return; }
+			const current = await this.reconcileCachedPromptFolders(prompts);
+			if (version !== this.listCacheWriteVersion) { return; }
+			if (current !== prompts && this._listCache === prompts) {
+				this._listCache = current;
+				this.listCacheRevision++;
+			}
 			const temporaryPath = `${this.cacheFilePath}.${crypto.randomUUID()}.tmp`;
 			try {
-				await fs.promises.writeFile(temporaryPath, contents, 'utf-8');
+				await fs.promises.writeFile(temporaryPath, JSON.stringify(current, null, 2), 'utf-8');
 				if (version === this.listCacheWriteVersion) {
+					assertOwner();
 					await fs.promises.rename(temporaryPath, this.cacheFilePath);
 				}
 			} finally {
 				await fs.promises.rm(temporaryPath, { force: true });
 			}
-		});
+		}));
 		// Кеш восстанавливается из папок; отказ его записи не отменяет сохранённый промпт.
 		this.listCacheWriteQueue = task.catch(() => { });
 		return this.listCacheWriteQueue;
@@ -572,9 +621,9 @@ export class StorageService implements vscode.Disposable {
 	}
 
 	/** Открывает стабильный UUID даже после переименования в другом окне; тесты: storageServiceContextFiles.test.ts. */
-	async getPromptByUuid(promptUuid: string): Promise<Prompt | null> {
+	async getPromptByUuid(promptUuid: string, rejectAmbiguous = false): Promise<Prompt | null> {
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const location = await this.findPromptLocationByUuid(promptUuid);
+			const location = await this.findPromptLocationByUuid(promptUuid, rejectAmbiguous);
 			if (!location) { return null; }
 			const prompt = await this.readPromptAtLocation(location.id, location);
 			if (prompt?.promptUuid === promptUuid.trim()) { return prompt; }
@@ -1175,7 +1224,7 @@ export class StorageService implements vscode.Disposable {
 	}
 
 	/** Читает кеш или явно пересобирает его из папок; тесты: storageServiceContextFiles.test.ts. */
-	async listPrompts(options?: { includeArchived?: boolean; forceRefresh?: boolean }): Promise<PromptConfig[]> {
+	async listPrompts(options?: { includeArchived?: boolean; forceRefresh?: boolean; verifyFolders?: boolean }): Promise<PromptConfig[]> {
 		if (options?.forceRefresh) {
 			await this.refreshListCacheFromDisk();
 		}
@@ -1191,11 +1240,16 @@ export class StorageService implements vscode.Disposable {
 				this.listCacheLoadTask = (async () => {
 					const cached = await this.readListCache();
 					if (this._listCache === null) {
-						this._listCache = cached ?? await this._scanAndCachePrompts();
+						if (cached) { this._listCache = cached; }
+						else { await this._scanAndCachePrompts(); }
 					}
 				})().finally(() => { this.listCacheLoadTask = null; });
 			}
 			await this.listCacheLoadTask;
+		} else if (options?.verifyFolders && !options.forceRefresh) {
+			const previous = this._listCache;
+			const verified = await this.reconcileCachedPromptFolders(previous).catch(() => previous);
+			if (this._listCache === previous && verified !== previous) { await this.writeListCache(verified); }
 		}
 		const prompts = this._listCache || [];
 		if (!options?.includeArchived) {
@@ -1255,10 +1309,9 @@ export class StorageService implements vscode.Disposable {
 		return configs.filter(Boolean) as PromptConfig[];
 	}
 
-	private async _scanAndCachePrompts(): Promise<PromptConfig[]> {
+	private async _scanAndCachePrompts(): Promise<void> {
 		const prompts = await this.readPromptConfigsFromDirectory(this.storageDir, false);
 		await this.writeListCache(prompts);
-		return prompts;
 	}
 
 	/** Publish normalized JSON while the UUID lock excludes saves and folder moves. */
@@ -1493,6 +1546,11 @@ export class StorageService implements vscode.Disposable {
 	private async withPromptWriteLock<T>(uuid: string, write: (assertOwner: () => void) => Promise<T>): Promise<T> {
 		const hash = crypto.createHash('sha256').update(uuid).digest('hex');
 		const key = path.join(path.dirname(this.storageDir), `.prompt-manager-save-${hash}`);
+		return this.withStorageLock(key, write);
+	}
+
+	/** Общая файловая блокировка принадлежит текущей операции до публикации результата. */
+	private async withStorageLock<T>(key: string, write: (assertOwner: () => void) => Promise<T>): Promise<T> {
 		let compromised: Error | undefined;
 		const assertOwner = () => { if (compromised) { throw compromised; } };
 		const release = await lock(key, {
@@ -1750,22 +1808,24 @@ export class StorageService implements vscode.Disposable {
 	}
 
 	/** Delete a prompt folder and notify linked-note consumers only after deletion is confirmed. */
-	async deletePrompt(id: string): Promise<void> {
-		const didExist = await this.exists(id);
-		const previous = didExist ? await this.getPrompt(id).catch(() => null) : null;
-		const dir = this.getPromptDirectoryPath(id);
-		try {
+	async deletePrompt(target: Pick<PromptConfig, 'id' | 'promptUuid' | 'archived'>): Promise<boolean> {
+		const { id, promptUuid, archived } = target;
+		if (!id || id === '.' || id === '..' || id === '__new__' || /[/\\\0]/.test(id)
+			|| this.isReservedPromptDirName(id) || !promptUuid || typeof archived !== 'boolean') { return false; }
+		const dir = this.promptDir(id, archived);
+		const deleted = await this.withPromptWriteLock(promptUuid, async assertOwner => {
+			const stored = this.readStoredConfig({ id, archived, dirPath: dir });
+			if (!stored || (stored.promptUuid?.trim() || legacyPromptUuid(dir)) !== promptUuid) { return false; }
+			assertOwner();
 			await vscode.workspace.fs.delete(vscode.Uri.file(dir), { recursive: true });
-		} catch {
-			// Already deleted or doesn't exist
+			return true;
+		});
+		if (deleted) {
+			if (!archived) { await this.removeListCacheEntry(id); }
+			// Старые ссылки заметок содержат только имя. В другой области может остаться одноимённая запись.
+			if (!(await this.exists(id))) { this._onDidDeletePrompt.fire({ id, promptUuid }); }
 		}
-		await this.removeListCacheEntry(id);
-		if (didExist && !(await this.exists(id))) {
-			this._onDidDeletePrompt.fire({
-				id,
-				...(previous?.promptUuid ? { promptUuid: previous.promptUuid } : {}),
-			});
-		}
+		return deleted;
 	}
 
 	/** Создаёт независимую копию без привязок чата; проверка: tests/storageServiceContextFiles.test.ts. */

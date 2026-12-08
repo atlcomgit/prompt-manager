@@ -26,6 +26,8 @@ const en: Record<string, string> = {
 	// --- Sidebar ---
 	'sidebar.new': '＋ New',
 	'sidebar.newTooltip': 'Create new prompt',
+	'sidebar.untitled': 'Untitled prompt',
+	'sidebar.reloadForDelete': 'Reload the VS Code window to delete this prompt using its verified identity.',
 	'sidebar.importTooltip': 'Import prompt',
 	'sidebar.filtersTooltip': 'Filters',
 	'sidebar.viewSettingsTooltip': 'List view settings',
@@ -1182,6 +1184,8 @@ const ru: Record<string, string> = {
 	// --- Sidebar ---
 	'sidebar.new': '＋ Новый',
 	'sidebar.newTooltip': 'Создать новый промпт',
+	'sidebar.untitled': 'Промпт без названия',
+	'sidebar.reloadForDelete': 'Перезагрузите окно VS Code, чтобы удалить выбранный промпт с проверкой его идентификатора.',
 	'sidebar.importTooltip': 'Импортировать промпт',
 	'sidebar.filtersTooltip': 'Фильтры',
 	'sidebar.viewSettingsTooltip': 'Настройки вида списка',

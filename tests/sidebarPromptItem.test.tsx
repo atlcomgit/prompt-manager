@@ -61,6 +61,15 @@ function renderPromptItemMarkup(
 	})));
 }
 
+test('sidebar shows a readable title for intentionally unnamed drafts and preserves custom folder names', () => {
+	for (const viewMode of ['compact', 'detailed'] as const) {
+		const show = (id: string, title: string) => renderPromptItemMarkup({ viewMode, prompt: makePrompt({ id, title }) });
+		assert.match(show('untitled-1', ''), />Untitled prompt</);
+		assert.match(show('imported-task', ''), />imported-task</);
+		assert.match(show('untitled', 'My title'), />My title</);
+	}
+});
+
 test('PromptItem renders loader instead of status label and progress while busy in detailed mode', () => {
 	const markup = renderPromptItemMarkup({
 		isBusy: true,

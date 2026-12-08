@@ -1064,7 +1064,7 @@ test('forced list refresh replaces stale memory and disk cache with actual promp
 	await seedPrompt(root, 'new-prompt', []);
 	// Намеренно оставляем устаревшим и файл кеша, а не только снимок первого экземпляра.
 	await (remote as any).listCacheWriteQueue;
-	await (local as any).writeListCacheFile(stale);
+	await fsp.writeFile(path.join(root, '.vscode/prompt-manager/prompt-list.json'), JSON.stringify(stale));
 	assert.deepEqual((await local.listPrompts()).map(p => p.id).sort(), ['deleted-prompt', 'old-title']);
 
 	const actual = await local.listPrompts({ forceRefresh: true });
@@ -1167,6 +1167,75 @@ test('forced list refresh preserves cache after a directory read error and can r
 });
 
 /** Перемещение в архив без watcher-события убирает строку из активных и сохраняет её в архиве. */
+test('a stale writer and a freshly opened workspace both resolve archived and newly created folders', async t => {
+	const { local, remote, root } = await createSharedStorageFixture(t, ['old-title', 'keep']);
+	const stale = await local.listPrompts();
+	await remote.archivePrompt('old-title');
+	await seedPrompt(root, 'new-task', []);
+	const observer = new (await importStorageService()).StorageService(root);
+	t.after(() => observer.dispose());
+	(observer as any)._listCache = stale;
+	assert.deepEqual((await observer.listPrompts({ verifyFolders: true })).map(p => p.id).sort(), ['keep', 'new-task']);
+	const keep = (await local.getPrompt('keep'))!;
+	await local.savePrompt({ ...keep, notes: 'Edited in the older window' }, { previousId: keep.id, skipHistory: true });
+	await (local as any).listCacheWriteQueue;
+	const cacheFile = path.join(root, '.vscode/prompt-manager/prompt-list.json');
+	const ids = (rows: { id: string }[]) => rows.map(row => row.id).sort();
+	assert.deepEqual(ids(JSON.parse(await fsp.readFile(cacheFile, 'utf8'))), ['keep', 'new-task']);
+	assert.deepEqual(ids(await local.listPrompts()), ['keep', 'new-task']);
+	await fsp.writeFile(cacheFile, JSON.stringify(stale));
+	const { StorageService } = await importStorageService();
+	const fresh = new StorageService(root);
+	t.after(() => fresh.dispose());
+	assert.deepEqual(ids(await fresh.listPrompts()), ['keep', 'new-task']);
+});
+
+/** Переиспользование имени папки не переносит удаление со старой строки на новую запись. */
+test('cached rows and deletion follow the UUID and archive location of the selected record', async t => {
+	const { local, remote, root } = await createSharedStorageFixture(t, ['original', 'keep']);
+	const old = (await local.getPrompt('original'))!;
+	await local.listPrompts();
+	assert.equal(await remote.deletePrompt(old), true);
+	const replacement = await remote.savePrompt({ ...old, promptUuid: 'replacement', title: 'Replacement' });
+	assert.equal(await local.deletePrompt(old), false);
+	assert.equal(await local.deletePrompt({ ...replacement, archived: true }), false);
+	assert.equal((await remote.getPrompt('original'))?.promptUuid, replacement.promptUuid);
+	const keep = (await local.getPrompt('keep'))!;
+	await local.savePrompt({ ...keep, notes: 'Update from stale window' }, { previousId: keep.id, skipHistory: true });
+	await (local as any).listCacheWriteQueue;
+	const rows = await local.listPrompts({ verifyFolders: true });
+	assert.equal(rows.find(row => row.id === old.id)?.promptUuid, replacement.promptUuid);
+	const index = JSON.parse(await fsp.readFile(path.join(local.getStorageDirectoryPath(), 'prompt-list.json'), 'utf8'));
+	assert.equal(index.find((row: typeof replacement) => row.id === old.id)?.title, replacement.title);
+	const archived = (await remote.archivePrompt(old.id))!;
+	const activeDir = await seedPrompt(root, old.id, []);
+	const deleted: string[] = [];
+	local.onDidDeletePrompt(info => deleted.push(info.id));
+	assert.equal(await local.deletePrompt(archived), true);
+	assert.ok(fs.existsSync(activeDir));
+	assert.deepEqual(deleted, []);
+});
+
+/** Одно окно уже проверило папки, когда другое архивирует промпт и запрашивает публикацию. */
+test('shared index lock publishes an archive after a delayed writer finishes', async t => {
+	const { local, remote } = await createSharedStorageFixture(t, ['original', 'keep']);
+	const atWrite = createStorageGate(), release = createStorageGate();
+	const original = (local as any).reconcileCachedPromptFolders.bind(local);
+	t.mock.method(local as any, 'reconcileCachedPromptFolders', async (rows: unknown) => {
+		const result = await original(rows);
+		atWrite.resolve();
+		await release.promise;
+		return result;
+	});
+	const keep = (await local.getPrompt('keep'))!;
+	await local.savePrompt({ ...keep, notes: 'Changed' }, { previousId: keep.id, skipHistory: true });
+	await atWrite.promise;
+	try { await remote.archivePrompt('original'); } finally { release.resolve(); }
+	await Promise.all([(local as any).listCacheWriteQueue, (remote as any).listCacheWriteQueue]);
+	const index = JSON.parse(await fsp.readFile(path.join(local.getStorageDirectoryPath(), 'prompt-list.json'), 'utf8'));
+	assert.deepEqual(index.map((row: typeof keep) => row.id), ['keep']);
+});
+
 test('forced list refresh reconciles active prompts with archive moves from another instance', async t => {
 	const { local, remote } = await createSharedStorageFixture(t);
 	await remote.archivePrompt('old-title');
@@ -1186,10 +1255,11 @@ test('deletePrompt fires a confirmed deletion event containing prompt UUID', asy
 		const service = new (StorageService as any)(root);
 		const deleted: Array<{ id: string; promptUuid?: string }> = [];
 		service.onDidDeletePrompt((info: { id: string; promptUuid?: string }) => deleted.push(info));
-		await service.deletePrompt(promptId);
+		const selected = await service.getPrompt(promptId);
+		assert.equal(await service.deletePrompt(selected), true);
 		assert.equal(fs.existsSync(folder), false);
 		assert.deepEqual(deleted, [{ id: promptId, promptUuid: 'uuid-' + promptId }]);
-		await service.deletePrompt(promptId);
+		assert.equal(await service.deletePrompt(selected), false);
 		assert.equal(deleted.length, 1);
 		service.dispose();
 	} finally {

@@ -53,6 +53,11 @@ export interface PromptOpenTarget {
 	promptUuid?: string;
 }
 
+/** Запрос внутри extension host. После создания или отказа список получает фактически открытую форму. */
+export interface PromptEditorOpenRequest extends PromptOpenTarget {
+	onDraftResolved?: (selection: PromptOpenTarget | null) => void;
+}
+
 // ---- Messages FROM webview TO extension ----
 
 export type WebviewToExtensionMessage =
@@ -76,10 +81,11 @@ export type WebviewToExtensionMessage =
 		requestId?: string;
 		localRevision?: number;
 	}
-	| { type: 'deletePrompt'; id: string }
+	| { type: 'deletePrompt'; id: string; promptUuid?: string }
+	| { type: 'deleteStoredPrompt'; id: string; promptUuid: string; archived: boolean }
 	| { type: 'duplicatePrompt'; id: string }
-	| { type: 'createPrompt' }
-	| ({ type: 'openPrompt' } & PromptOpenTarget)
+	| { type: 'createPrompt'; requestId?: string }
+	| ({ type: 'openPrompt'; requestId?: string } & PromptOpenTarget)
 	| { type: 'importPrompt' }
 	| { type: 'exportPrompt'; id: string }
 	| { type: 'startChatPreflight'; id: string; prompt?: Prompt; forceRebindChat?: boolean; requestId?: string }
@@ -331,10 +337,12 @@ export type ExtensionToWebviewMessage =
 	| { type: 'promptAgentProgress'; promptId: string; promptUuid?: string; progress?: number }
 	| { type: 'promptSaved'; prompt: PromptConfig; previousId?: string; movedFromId?: string; requestId?: string }
 	| { type: 'promptAiEnrichmentState'; promptId: string; promptUuid?: string; title: boolean; description: boolean }
-	| { type: 'promptDeleted'; id: string }
+	| { type: 'promptDeleted'; id: string; promptUuid?: string }
+	| { type: 'sidebarDraftClosed'; promptUuid: string }
 	| { type: 'promptDuplicated'; prompt: PromptConfig }
-	| { type: 'sidebarState'; state: SidebarState }
-	| { type: 'sidebarSelectionChanged'; id: string | null }
+	| { type: 'sidebarState'; state: SidebarState; supportsDraftIdentity?: boolean; supportsSelectionRequests?: boolean; requestId?: string }
+	| { type: 'sidebarSelectionChanged'; id: string | null; promptUuid?: string | null; requestId?: string }
+	| { type: 'sidebarDraftResolved'; requestId: string; selection: PromptOpenTarget | null }
 	| { type: 'workspaceFolders'; folders: string[] }
 	| { type: 'availableModels'; models: Array<{ id: string; name: string }> }
 	| { type: 'availableSkills'; skills: Array<{ id: string; name: string; description: string }> }

@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { usePromptHoverPreview } from '../PromptHoverPreview';
+import { getSidebarPromptTitle } from '../promptDisplayTitle';
 import { PROMPT_HOVER_CARD_ID } from './PromptHoverCard';
 import { PROMPT_STATUS_ORDER, type PromptConfig, type PromptStatus, type SidebarViewMode } from '../../../types/prompt';
 import {
@@ -23,7 +24,7 @@ interface Props {
   isSelected: boolean;
   isBusy?: boolean;
   onOpen: (id: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (prompt: PromptConfig) => void;
   onDuplicate: (id: string) => void;
   onToggleFavorite: (id: string) => void;
   onExport: (id: string) => void;
@@ -150,7 +151,7 @@ export const PromptItem: React.FC<Props> = ({
   const busyTitle = t('sidebar.promptBusy');
   const compactTaskNumber = normalizeCompactTaskNumber(prompt.taskNumber);
   const resolvedCompactTaskColumnTrack = compactTaskColumnTrack || resolveCompactTaskColumnTrack(prompt.taskNumber);
-  const compactTitle = prompt.title?.trim() || prompt.id;
+  const displayTitle = getSidebarPromptTitle(prompt, t('sidebar.untitled'));
   const statusMenuIndex = 2;
   const menuItems: Array<{
     id: string;
@@ -194,7 +195,7 @@ export const PromptItem: React.FC<Props> = ({
       id: 'delete',
       icon: '🗑',
       label: t('common.delete'),
-      onClick: () => onDelete(prompt.id),
+      onClick: () => onDelete(prompt),
       danger: true,
     },
   ];
@@ -305,7 +306,7 @@ export const PromptItem: React.FC<Props> = ({
           </div>
           <div style={styles.compactTitle}>
             <span style={{ ...styles.compactTitleText, ...(selFg ? { color: selFg } : {}) }}>
-              {compactTitle}
+              {displayTitle}
             </span>
             {prompt.favorite && <span style={styles.compactMarker}>⭐</span>}
             {prompt.archived && (
@@ -381,7 +382,7 @@ export const PromptItem: React.FC<Props> = ({
           <div style={styles.content}>
             <div style={{ ...styles.title, ...(selFg ? { color: selFg } : {}) }}>
               {prompt.favorite && <span style={styles.star}>⭐</span>}
-              {prompt.title || prompt.id}
+              {displayTitle}
             </div>
             <div style={{
               ...styles.description,

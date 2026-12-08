@@ -202,6 +202,10 @@ test('reconcileSidebarPromptSavingSelection captures promptUuid for optimistic n
 });
 
 test('reconcileSidebarPromptSavingSelection ignores unrelated saving prompt updates', () => {
+	const boundDraft = { selectedId: '__new__', selectedPromptUuid: 'new-form' };
+	assert.deepEqual(reconcileSidebarPromptSavingSelection(boundDraft, {
+		id: '__new__', promptUuid: 'previous-form',
+	}), boundDraft);
 	const result = reconcileSidebarPromptSavingSelection({
 		selectedId: '__new__',
 		selectedPromptUuid: null,

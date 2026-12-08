@@ -93,6 +93,11 @@ export const SidebarApp: React.FC = () => {
   const [showViewSettings, setShowViewSettings] = useState(false);
   const [hasHydratedState, setHasHydratedState] = useState(false);
   const [showOptimisticNewPrompt, setShowOptimisticNewPrompt] = useState(false);
+  const requestedDraft = useRef<{ requestId: string; promptUuid: string | null; legacySaveUuid?: string } | null>(null);
+  const selectionRequestId = useRef<string>();
+  const supportsSelectionRequests = useRef(false);
+  const [deleteRequiresReload, setDeleteRequiresReload] = useState(false);
+  const supportsDraftIdentity = useRef(true);
   const [savingPromptKeys, setSavingPromptKeys] = useState<string[]>([]);
   const [aiEnrichmentPromptKeys, setAiEnrichmentPromptKeys] = useState<string[]>([]);
   const [customGroups, setCustomGroups] = useState<PromptCustomGroup[]>([]);
@@ -101,11 +106,6 @@ export const SidebarApp: React.FC = () => {
     prompts: [],
     archivedPrompts: [],
   });
-
-  /** Keep the debounced open callback tied to the newest prompt UUIDs. */
-  useEffect(() => {
-    promptCollectionsRef.current = { prompts, archivedPrompts };
-  }, [archivedPrompts, prompts]);
 
   const optimisticPrompt = useMemo<PromptConfig>(() => {
     const draft = createDefaultPrompt('__new__');
@@ -180,23 +180,45 @@ export const SidebarApp: React.FC = () => {
         setPrompts(msg.prompts);
         setArchivedPrompts(msg.archivedPrompts || []);
         const nextArchivedPrompts = (msg.archivedPrompts as PromptConfig[] | undefined) || [];
+        promptCollectionsRef.current = { prompts: msg.prompts, archivedPrompts: nextArchivedPrompts };
         const combinedPrompts = [...(msg.prompts as PromptConfig[]), ...nextArchivedPrompts];
-        const reconciledSelection = reconcileSidebarSelection(combinedPrompts, {
+        const reconciledSelection = reconcileSidebarSelection(combinedPrompts, requestedDraft.current ? {
+          selectedId: '__new__',
+          selectedPromptUuid: requestedDraft.current.promptUuid,
+        } : {
           selectedId,
           selectedPromptUuid,
         });
         // Clear the optimistic placeholder only after the exact persisted prompt is resolved.
-        if (showOptimisticNewPrompt && reconciledSelection.selectedId !== '__new__') {
+        if (reconciledSelection.selectedId !== '__new__') {
+          if (supportsDraftIdentity.current) { requestedDraft.current = null; }
           setShowOptimisticNewPrompt(false);
         }
         setSelectedId(reconciledSelection.selectedId);
         setSelectedPromptUuid(reconciledSelection.selectedPromptUuid);
+        if (!supportsDraftIdentity.current && requestedDraft.current?.legacySaveUuid) {
+          vscode.postMessage({ type: 'getSidebarState' });
+        }
         setIsLoading(false);
         break;
       case 'sidebarState': {
         const state: SidebarState = msg.state;
-        setSelectedId(state.selectedPromptId || null);
-        setSelectedPromptUuid(state.selectedPromptUuid || null);
+        supportsDraftIdentity.current = msg.supportsDraftIdentity === true;
+        supportsSelectionRequests.current = msg.supportsSelectionRequests === true;
+        if (supportsSelectionRequests.current) { setDeleteRequiresReload(false); }
+        const draft = requestedDraft.current;
+        const confirmedLegacy = !supportsDraftIdentity.current && draft?.legacySaveUuid
+          && state.selectedPromptUuid === draft.legacySaveUuid && promptCollectionsRef.current.prompts.some(
+            p => p.id === state.selectedPromptId && p.promptUuid === state.selectedPromptUuid);
+        if (confirmedLegacy && draft) {
+          draft.promptUuid = state.selectedPromptUuid;
+          setShowOptimisticNewPrompt(false);
+          setSelectedId(state.selectedPromptId);
+          setSelectedPromptUuid(state.selectedPromptUuid);
+        } else if (!draft && (!supportsSelectionRequests.current || !selectionRequestId.current || msg.requestId === selectionRequestId.current)) {
+          setSelectedId(state.selectedPromptId || null);
+          setSelectedPromptUuid(state.selectedPromptUuid || null);
+        }
         if (state.filters) {
           setSearch(state.filters.search || '');
           setStatusFilter(state.filters.status || []);
@@ -213,16 +235,53 @@ export const SidebarApp: React.FC = () => {
         break;
       }
       case 'sidebarSelectionChanged': {
+        if (supportsSelectionRequests.current && selectionRequestId.current && msg.requestId !== selectionRequestId.current) { break; }
+        if (!supportsSelectionRequests.current && requestedDraft.current && msg.id !== '__new__') { break; }
         const nextSelectedId = msg.id || null;
+        requestedDraft.current = null;
+        setShowOptimisticNewPrompt(nextSelectedId === '__new__');
         const matchingPrompt = nextSelectedId
           ? [...prompts, ...archivedPrompts].find(prompt => prompt.id === nextSelectedId)
           : null;
         setSelectedId(nextSelectedId);
-        setSelectedPromptUuid(matchingPrompt?.promptUuid || null);
+        setSelectedPromptUuid(msg.promptUuid || matchingPrompt?.promptUuid || null);
+        break;
+      }
+      case 'sidebarDraftResolved': {
+        if (!requestedDraft.current || requestedDraft.current.requestId !== msg.requestId) { break; }
+        const actual = msg.selection;
+        if (actual?.id !== '__new__') {
+          requestedDraft.current = null;
+          setShowOptimisticNewPrompt(false);
+          setSelectedId(actual?.id || null);
+          setSelectedPromptUuid(actual?.promptUuid || null);
+          break;
+        }
+        requestedDraft.current.promptUuid = actual.promptUuid;
+        const { prompts, archivedPrompts } = promptCollectionsRef.current;
+        const selection = reconcileSidebarSelection([...prompts, ...archivedPrompts], {
+          selectedId: '__new__', selectedPromptUuid: actual.promptUuid,
+        });
+        setSelectedId(selection.selectedId);
+        setSelectedPromptUuid(selection.selectedPromptUuid);
+        if (selection.selectedId !== '__new__') {
+          requestedDraft.current = null;
+          setShowOptimisticNewPrompt(false);
+        }
+        break;
+      }
+      case 'sidebarDraftClosed': {
+        const draft = requestedDraft.current;
+        if (draft ? draft.promptUuid === msg.promptUuid : selectedId === '__new__' && selectedPromptUuid === msg.promptUuid) {
+          requestedDraft.current = null;
+          setShowOptimisticNewPrompt(false);
+          setSelectedId(null);
+          setSelectedPromptUuid(null);
+        }
         break;
       }
       case 'promptDeleted':
-        applyDeletedPromptState(String(msg.id || ''));
+        if (!msg.promptUuid || msg.promptUuid === selectedPromptUuid) { applyDeletedPromptState(String(msg.id || '')); }
         break;
       case 'triggerCreatePrompt':
         handleCreate();
@@ -233,15 +292,19 @@ export const SidebarApp: React.FC = () => {
         if (!id && !promptUuid) {
           break;
         }
-        const nextSavingSelection = reconcileSidebarPromptSavingSelection({
-          selectedId,
-          selectedPromptUuid,
-        }, {
-          id,
-          promptUuid,
-        });
-        setSelectedId(nextSavingSelection.selectedId);
-        setSelectedPromptUuid(nextSavingSelection.selectedPromptUuid);
+        const draft = requestedDraft.current;
+        if (draft && !supportsDraftIdentity.current && msg.saving && id === '__new__' && promptUuid) {
+          draft.legacySaveUuid = promptUuid;
+          draft.promptUuid = null;
+          setShowOptimisticNewPrompt(true);
+          setSelectedId('__new__');
+          setSelectedPromptUuid(null);
+        } else if (!draft) {
+          const nextSavingSelection = reconcileSidebarPromptSavingSelection({ selectedId, selectedPromptUuid }, { id, promptUuid });
+          if (nextSavingSelection.selectedPromptUuid !== selectedPromptUuid) {
+            setSelectedPromptUuid(nextSavingSelection.selectedPromptUuid);
+          }
+        }
         setSavingPromptKeys(prev => updateSidebarPromptActivityKeys(prev, { id, promptUuid }, Boolean(msg.saving)));
         break;
       }
@@ -324,6 +387,15 @@ export const SidebarApp: React.FC = () => {
   );
 
   const handleOpenPrompt = (id: string) => {
+    if (id === '__new__' && requestedDraft.current) {
+      const { promptUuid } = requestedDraft.current;
+      if (promptUuid) { vscode.postMessage({ type: 'openPrompt', id, promptUuid, requestId: selectionRequestId.current }); }
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    selectionRequestId.current = requestId;
+    requestedDraft.current = null;
+    setShowOptimisticNewPrompt(false);
     const matchingPrompt = [...prompts, ...archivedPrompts].find(prompt => prompt.id === id) || null;
     setSelectedId(id);
     setSelectedPromptUuid(matchingPrompt?.promptUuid || null);
@@ -335,7 +407,7 @@ export const SidebarApp: React.FC = () => {
       const latestCollections = promptCollectionsRef.current;
       const latestPrompt = [...latestCollections.prompts, ...latestCollections.archivedPrompts]
         .find(prompt => prompt.id === id) || null;
-      vscode.postMessage({ type: 'openPrompt', id, promptUuid: latestPrompt?.promptUuid || undefined });
+      vscode.postMessage({ type: 'openPrompt', id, promptUuid: latestPrompt?.promptUuid || undefined, requestId });
     }, OPEN_PROMPT_DEBOUNCE_MS);
   };
 
@@ -344,19 +416,30 @@ export const SidebarApp: React.FC = () => {
       window.clearTimeout(openPromptTimerRef.current);
       openPromptTimerRef.current = null;
     }
+    const requestId = crypto.randomUUID();
+    selectionRequestId.current = requestId;
+    requestedDraft.current = { requestId, promptUuid: null };
     setShowOptimisticNewPrompt(true);
     setSelectedId('__new__');
     setSelectedPromptUuid(null);
-    vscode.postMessage({ type: 'createPrompt' });
+    vscode.postMessage({ type: 'createPrompt', requestId });
   };
 
-  const handleDelete = (id: string) => {
-    if (id === '__new__' && openPromptTimerRef.current !== null) {
+  const handleDelete = (prompt: PromptConfig) => {
+    if (prompt.id !== '__new__') {
+      if (!supportsSelectionRequests.current) { setDeleteRequiresReload(true); return; }
+      vscode.postMessage({ type: 'deleteStoredPrompt', id: prompt.id, promptUuid: prompt.promptUuid, archived: prompt.archived });
+      return;
+    }
+    const promptUuid = requestedDraft.current?.promptUuid || selectedPromptUuid;
+    if (!promptUuid) { return; }
+    requestedDraft.current = null;
+    if (openPromptTimerRef.current !== null) {
       window.clearTimeout(openPromptTimerRef.current);
       openPromptTimerRef.current = null;
     }
-    applyDeletedPromptState(id);
-    vscode.postMessage({ type: 'deletePrompt', id });
+    applyDeletedPromptState(prompt.id);
+    vscode.postMessage({ type: 'deletePrompt', id: prompt.id, promptUuid });
   };
 
   const handleDuplicate = (id: string) => {
@@ -403,6 +486,7 @@ export const SidebarApp: React.FC = () => {
 
   return (
     <div style={styles.container}>
+      {deleteRequiresReload && <div role="status">{t('sidebar.reloadForDelete')}</div>}
       <Toolbar
         onCreateNew={handleCreate}
         onImport={handleImport}

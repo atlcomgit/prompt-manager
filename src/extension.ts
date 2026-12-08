@@ -566,11 +566,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const openPromptOutsideSidebar = async (target: string | PromptOpenTarget): Promise<void> => {
 		const promptTarget = normalizePromptOpenTarget(target);
 		const id = promptTarget.id;
-		await editorPanelManager.openPrompt(promptTarget);
-		if (id !== '__new__') {
-			await stateService.saveLastPromptId(id);
-		}
-		await sidebarProvider.syncSelectedPrompt(id);
+		await sidebarProvider.syncSelectionAfterOpen(id, () => editorPanelManager.openPrompt(promptTarget));
 	};
 
 	// Страница доски и виджет редактора работают через общий контроллер заметок.
@@ -604,11 +600,7 @@ export function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(quickNotesController, quickNotesBoardPanelManager);
 
 	const openPromptAndStartChatOutsideSidebar = async (id: string): Promise<void> => {
-		await editorPanelManager.openPromptAndStartChat(id);
-		if (id !== '__new__') {
-			await stateService.saveLastPromptId(id);
-		}
-		await sidebarProvider.syncSelectedPrompt(id);
+		await sidebarProvider.syncSelectionAfterOpen(id, () => editorPanelManager.openPromptAndStartChat(id));
 	};
 
 	// Open prompt when selected in sidebar
@@ -617,9 +609,12 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 
 	// Close prompt editor tab immediately when prompt is deleted from sidebar
-	sidebarProvider.onDidDeletePrompt((id) => {
-		editorPanelManager.closePromptSilently(id);
+	sidebarProvider.onDidDeletePrompt((target) => {
+		editorPanelManager.closePromptSilently(target.id, target.promptUuid, target.archived);
 	});
+	context.subscriptions.push(editorPanelManager.onDidCloseDraft(promptUuid => {
+		sidebarProvider.postMessage({ type: 'sidebarDraftClosed', promptUuid });
+	}));
 
 	// Refresh sidebar when prompt is saved in editor
 	editorPanelManager.onDidSave(async () => {
@@ -759,15 +754,19 @@ export function activate(context: vscode.ExtensionContext) {
 		vscode.commands.registerCommand('promptManager.openRecoveryDraft', () => editorPanelManager.openRecoveryDraft()),
 
 		vscode.commands.registerCommand('promptManager.deletePrompt', async () => {
-			const prompts = await storageService.listPrompts();
-			const items = prompts.map(p => ({ label: p.title || p.id, id: p.id }));
+			const prompts = await storageService.listPrompts({ verifyFolders: true });
+			const items = prompts.map(p => ({ label: p.title || p.id, id: p.id, promptUuid: p.promptUuid, archived: p.archived }));
 			const selected = await vscode.window.showQuickPick(items, {
 				placeHolder: 'Выберите промпт для удаления',
 			});
 			if (selected) {
-				await storageService.deletePrompt(selected.id);
-				editorPanelManager.closePromptSilently(selected.id);
+				const deleted = await storageService.deletePrompt(selected);
+				if (deleted) { editorPanelManager.closePromptSilently(selected.id, selected.promptUuid, selected.archived); }
 				await sidebarProvider.refreshList();
+				if (!deleted) {
+					void vscode.window.showWarningMessage('Выбранный промпт уже изменился или перемещён.');
+					return;
+				}
 				vscode.window.showInformationMessage(`Промпт "${selected.label}" удалён.`);
 			}
 		}),

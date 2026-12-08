@@ -4,7 +4,7 @@
 
 import * as vscode from 'vscode';
 import { getWebviewHtml } from '../utils/webviewHtml.js';
-import type { WebviewToExtensionMessage, ExtensionToWebviewMessage, PromptOpenTarget } from '../types/messages.js';
+import type { WebviewToExtensionMessage, ExtensionToWebviewMessage, PromptEditorOpenRequest } from '../types/messages.js';
 import { isPromptStatus, markPromptChatAutoCompleteAfter, type PromptStatus } from '../types/prompt.js';
 import type { ChatMemoryInstructionService } from '../services/chatMemoryInstructionService.js';
 import type { CustomGroupsService } from '../services/customGroupsService.js';
@@ -22,9 +22,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 	private _view?: vscode.WebviewView;
 	/** Последний запрос списка отменяет доставку более старого снимка; тесты: sidebarProvider.test.ts. */
 	private listRefreshVersion = 0;
-	private _onDidOpenPrompt = new vscode.EventEmitter<PromptOpenTarget>();
+	/** Отложенное чтение папки не может вернуть выделение после следующего выбора или создания. */
+	private selectionVersion = 0;
+	private lastSelectionRequestId?: string;
+	private _onDidOpenPrompt = new vscode.EventEmitter<PromptEditorOpenRequest>();
 	public readonly onDidOpenPrompt = this._onDidOpenPrompt.event;
-	private _onDidDeletePrompt = new vscode.EventEmitter<string>();
+	private _onDidDeletePrompt = new vscode.EventEmitter<{ id: string; promptUuid?: string; archived?: boolean }>();
 	public readonly onDidDeletePrompt = this._onDidDeletePrompt.event;
 	private _onDidSave = new vscode.EventEmitter<ExternalPromptConfigChange[]>();
 	public readonly onDidSave = this._onDidSave.event;
@@ -127,7 +130,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 	async refreshList(options?: { forceRefresh?: boolean }): Promise<void> {
 		const requestVersion = ++this.listRefreshVersion;
 		const [prompts, archivedPrompts] = await Promise.all([
-			this.storageService.listPrompts(options),
+			this.storageService.listPrompts({ ...options, verifyFolders: true }),
 			this.storageService.listArchivedPrompts(),
 		]);
 
@@ -147,8 +150,20 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 		}
 	}
 
-	/** Sync selected prompt in persisted sidebar state and active webview */
+	/** Запоздалое открытие из трекера или команды не возвращает выделение после нового щелчка в списке. */
+	async syncSelectionAfterOpen(id: string, open: () => Promise<void>): Promise<void> {
+		const version = ++this.selectionVersion;
+		await open();
+		if (version !== this.selectionVersion) { return; }
+		await Promise.all([
+			this.syncSelectedPrompt(id),
+			id !== '__new__' ? this.stateService.saveLastPromptId(id) : undefined,
+		]);
+	}
+
 	async syncSelectedPrompt(id: string | null): Promise<void> {
+		const version = ++this.selectionVersion;
+		const requestId = this.lastSelectionRequestId;
 		const normalizedId = (id || '').trim() || null;
 		let selectedPromptUuid: string | null = null;
 
@@ -157,6 +172,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 			selectedPromptUuid = (prompt?.promptUuid || '').trim() || null;
 		}
 
+		if (version !== this.selectionVersion) { return; }
 		const state = this.stateService.getSidebarState();
 		if (state.selectedPromptId !== normalizedId || state.selectedPromptUuid !== selectedPromptUuid) {
 			await this.stateService.saveSidebarState({
@@ -165,7 +181,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 				selectedPromptUuid,
 			});
 		}
-		this.postMessage({ type: 'sidebarSelectionChanged', id: normalizedId });
+		if (version === this.selectionVersion) {
+			this.postMessage({ type: 'sidebarSelectionChanged', id: normalizedId, promptUuid: selectedPromptUuid, requestId });
+		}
 	}
 
 	/** Обрабатывает действия списка, включая сохранение выбора; проверки: sidebarProvider.test.ts. */
@@ -193,7 +211,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 				);
 				await this.refreshList();
 				const state = this.stateService.getSidebarState();
-				this.postMessage({ type: 'sidebarState', state });
+				this.postMessage({ type: 'sidebarState', state, supportsDraftIdentity: true, supportsSelectionRequests: true, requestId: this.lastSelectionRequestId });
 				if (this.customGroupsService) {
 					try {
 						const groups = await this.customGroupsService.listGroups();
@@ -206,25 +224,39 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 			}
 
 			case 'openPrompt': {
+				this.lastSelectionRequestId = msg.requestId;
+				++this.selectionVersion;
 				this._onDidOpenPrompt.fire({ id: msg.id, promptUuid: msg.promptUuid });
-				await this.stateService.saveLastPromptId(msg.id);
-				await this.syncSelectedPrompt(msg.id);
+				if (msg.id === '__new__') { break; }
+				await Promise.all([this.syncSelectedPrompt(msg.id), this.stateService.saveLastPromptId(msg.id)]);
 				break;
 			}
 
 			case 'createPrompt': {
-				this._onDidOpenPrompt.fire({ id: '__new__' });
+				++this.selectionVersion;
+				const requestId = msg.requestId;
+				this.lastSelectionRequestId = requestId;
+				this._onDidOpenPrompt.fire({ id: '__new__', onDraftResolved: requestId
+					? selection => this.postMessage({ type: 'sidebarDraftResolved', requestId, selection })
+					: undefined });
 				break;
 			}
 
-			case 'deletePrompt': {
-				await this.storageService.deletePrompt(msg.id);
-				const selectedPromptId = (this.stateService.getSidebarState().selectedPromptId || '').trim() || null;
-				if (msg.id === '__new__' || selectedPromptId === msg.id) {
+			case 'deletePrompt':
+			case 'deleteStoredPrompt': {
+				const confirmed = msg.type === 'deleteStoredPrompt'
+					? await this.storageService.deletePrompt(msg) : msg.id === '__new__' && Boolean(msg.promptUuid);
+				if (!confirmed) {
+					void vscode.window.showWarningMessage('Не удалось подтвердить выбранную запись. Обновите список промптов.');
+					await this.refreshList();
+					break;
+				}
+				const state = this.stateService.getSidebarState();
+				if (state.selectedPromptId === msg.id && (!state.selectedPromptUuid || state.selectedPromptUuid === msg.promptUuid)) {
 					await this.syncSelectedPrompt(null);
 				}
-				this._onDidDeletePrompt.fire(msg.id);
-				this.postMessage({ type: 'promptDeleted', id: msg.id });
+				this._onDidDeletePrompt.fire(msg);
+				this.postMessage({ type: 'promptDeleted', id: msg.id, promptUuid: msg.promptUuid });
 				await this.refreshList();
 				break;
 			}
@@ -296,7 +328,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
 			case 'getSidebarState': {
 				const state = this.stateService.getSidebarState();
-				this.postMessage({ type: 'sidebarState', state });
+				this.postMessage({ type: 'sidebarState', state, supportsDraftIdentity: true, supportsSelectionRequests: true, requestId: this.lastSelectionRequestId });
 				break;
 			}
 

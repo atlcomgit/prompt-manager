@@ -20,7 +20,7 @@ interface Props {
   customGroups?: PromptCustomGroup[];
   onToggleGroup: (collapseKey: string) => void;
   onOpen: (id: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (prompt: PromptConfig) => void;
   onDuplicate: (id: string) => void;
   onToggleFavorite: (id: string) => void;
   onExport: (id: string) => void;

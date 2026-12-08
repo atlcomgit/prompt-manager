@@ -256,6 +256,30 @@ test('SidebarProvider saves active task only when selection changes', async () =
 	assert.deepEqual(calls[1], { id: null, uuid: null });
 });
 
+/** Запоздавшее чтение прошлого промпта не возвращает выделение после нажатия «Новый промпт». */
+test('creating a draft supersedes a pending sidebar selection and reports the actual editor identity', async () => {
+	const { SidebarProvider } = await importSidebarProvider();
+	const messages: unknown[] = [];
+	let finishRead!: (prompt: ReturnType<typeof makePrompt>) => void;
+	const provider = new SidebarProvider({ fsPath: '/unused-extension' } as any, {
+		getStorageDirectoryPath: () => '/unused-storage',
+		getPrompt: () => new Promise(resolve => { finishRead = resolve; }),
+	} as any, {} as any, {} as any, {} as any, {
+		saveLastPromptId: async () => undefined,
+		getSidebarState: () => ({}),
+		saveSidebarState: async () => assert.fail('obsolete sidebar selection was persisted'),
+	} as any);
+	provider.postMessage = message => { messages.push(message); };
+	provider.onDidOpenPrompt(target => target.onDraftResolved?.({ id: '__new__', promptUuid: 'fresh' }));
+	const selecting = (provider as any).handleMessage({ type: 'openPrompt', id: 'older' });
+	await (provider as any).handleMessage({ type: 'createPrompt', requestId: 'second' });
+	finishRead(makePrompt('older', 'completed'));
+	await selecting;
+	assert.deepEqual(messages, [{ type: 'sidebarDraftResolved', requestId: 'second',
+		selection: { id: '__new__', promptUuid: 'fresh' } }]);
+	provider.dispose();
+});
+
 /** Начальное выделение экспортируется при готовности списка даже без открытия редактора. */
 test('SidebarProvider restores active task before loading the prompt list', async () => {
 	const { SidebarProvider } = await importSidebarProvider();

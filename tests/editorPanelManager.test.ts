@@ -298,6 +298,10 @@ function createVsCodeMock() {
 				listener(value);
 			}
 		}
+
+		dispose(): void {
+			this.listeners.length = 0;
+		}
 	}
 
 	class Disposable {
@@ -6118,7 +6122,7 @@ async function createDiskEditor(t: TestContext, enableTitle: boolean) {
 			for (const task of background) { await task(); }
 		} finally {
 			disk.dispose(); remote.dispose();
-			await Promise.all([(disk as any).listCacheWriteQueue, (remote as any).listCacheWriteQueue]);
+			await Promise.all([disk, remote].flatMap(store => [(store as any).listCacheWriteQueue, (store as any).activeTaskWriteQueue]));
 			rmSync(root, { recursive: true, force: true });
 			resetVsCodeCommandMock();
 		}
@@ -6127,6 +6131,16 @@ async function createDiskEditor(t: TestContext, enableTitle: boolean) {
 	await manager.openPrompt('__new__');
 	const key = '__prompt_editor_singleton__';
 	const panel = vscodeCreatedWebviewPanels.at(-1)!;
+	// Extension Host запрещает читать webview и менять заголовок с момента dispose, даже пока запись идёт.
+	const webview = panel.webview;
+	let title = panel.title;
+	const assertLive = () => {
+		if (panel.disposed) { throw new Error('Webview is disposed'); }
+	};
+	Object.defineProperties(panel, {
+		webview: { get() { assertLive(); return webview; } },
+		title: { get() { assertLive(); return title; }, set(value: string) { assertLive(); title = value; } },
+	});
 	const bootId = (manager as any).panelBootIds.get(key);
 	const draft = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), title: enableTitle ? '' : 'First',
 		content: 'This prompt has enough words to generate a descriptive title for its new directory', notes: '', projects: [] };
@@ -6299,9 +6313,138 @@ test('partial first acknowledgement and panel exit retain independent changes ac
 	}
 });
 
+/** Первая форма уже содержит последние настройки. Папку создают только правки или явное сохранение. */
+test('new prompt keeps its identity on reveal and saves edits without creating folders for inherited defaults', async t => {
+	const { manager, remote, disk, draft, sendSave, key } = await createDiskEditor(t, false);
+	await sendSave({ ...draft, title: 'Original', languages: ['php'], frameworks: ['laravel'],
+		skills: ['review'], mcpTools: ['tool'], hooks: ['hook'], model: 'keep-current-model' }, 'seed', 1);
+	const original = (await remote.getPromptByUuid(draft.promptUuid))!;
+	let openedUuid = '';
+	const openNew = () => manager.openPrompt({ id: '__new__', onDraftResolved: selection => {
+		assert.equal(selection?.id, '__new__');
+		openedUuid = selection?.promptUuid || '';
+	} });
+	await openNew();
+	const firstUuid = openedUuid;
+	assert.ok(firstUuid && firstUuid !== original.promptUuid);
+	await manager.openPrompt({ id: '__new__', promptUuid: firstUuid });
+	assert.equal((manager as any).panelPromptRefs.get(key).promptUuid, firstUuid);
+	await openNew();
+	assert.notEqual(openedUuid, firstUuid);
+	const panel = vscodeCreatedWebviewPanels.at(-1)!;
+	const fresh = clonePrompt((manager as any).panelPromptRefs.get(key));
+	assert.deepEqual(fresh.languages, ['php']);
+	assert.deepEqual(fresh.frameworks, ['laravel']);
+	assert.equal(fresh.model, 'keep-current-model');
+	const dirty = (prompt: typeof fresh, revision: number) => panel.emitMessage({ type: 'markDirty', dirty: true,
+		bootId: (manager as any).panelBootIds.get(key), localRevision: revision, promptId: '__new__', prompt });
+	await dirty({ ...fresh, notes: 'Temporary edit' }, 1);
+	await dirty(fresh, 2);
+	panel.dispose();
+	await (manager as any).pendingEditorClose;
+	assert.deepEqual((await disk.listPrompts({ forceRefresh: true })).map(p => p.id), [original.id]);
+
+	await openNew();
+	const noteOnly = { ...clonePrompt((manager as any).panelPromptRefs.get(key)), notes: 'Keep my note' };
+	const activePanel = vscodeCreatedWebviewPanels.at(-1)!;
+	await activePanel.emitMessage({ type: 'markDirty', dirty: true, bootId: (manager as any).panelBootIds.get(key),
+		localRevision: 1, promptId: '__new__', prompt: noteOnly });
+	await openNew();
+	assert.equal((await remote.getPromptByUuid(noteOnly.promptUuid))?.notes, noteOnly.notes);
+	assert.equal((await disk.listPrompts({ forceRefresh: true })).length, 2);
+
+	const current = clonePrompt((manager as any).panelPromptRefs.get(key));
+	await (manager as any).stateService.saveSidebarState({ selectedPromptId: '__new__', selectedPromptUuid: current.promptUuid });
+	await activePanel.emitMessage({ type: 'savePrompt', source: 'manual', bootId: (manager as any).panelBootIds.get(key),
+		requestId: 'first-named-save', localRevision: 1, prompt: { ...current, title: 'Named task', taskNumber: 'TRE-158' } });
+	await (disk as any).activeTaskWriteQueue;
+	const active = JSON.parse(readFileSync(join(disk.getStorageDirectoryPath(), 'task-active.json'), 'utf8'));
+	assert.equal(active.promptUuid, openedUuid);
+	assert.equal(active.taskNumber, 'TRE-158');
+	assert.equal(active.title, 'Named task');
+	assert.equal(active.id, (await remote.getPromptByUuid(openedUuid))?.id);
+	activePanel.dispose();
+	await manager.openPrompt({ id: '__new__', promptUuid: openedUuid });
+	assert.equal((manager as any).panelPromptRefs.get(key).id, active.id);
+});
+
+/** Последний показ черновика отменяет переход; закрытие сообщает UUID именно этой формы. */
+test('last draft reveal cancels an earlier open and clean close dismisses exactly its UUID', async t => {
+	const { manager, disk, remote, panel, key, draft } = await createDiskEditor(t, false);
+	const other = await remote.savePrompt({ ...draft, id: 'other', promptUuid: 'other-uuid', title: 'Other' });
+	await remote.saveActiveTask(other.id, other.promptUuid);
+	const entered = createDeferred<void>(), resume = createDeferred<void>();
+	const read = (manager as any).loadPromptForOpen.bind(manager);
+	t.mock.method(manager as any, 'loadPromptForOpen', async (...args: unknown[]) => {
+		entered.resolve(); await resume.promise; return read(...args);
+	});
+	const older = manager.openPrompt(other.id);
+	await entered.promise;
+	try { await manager.openPrompt({ id: '__new__', promptUuid: draft.promptUuid }); } finally { resume.resolve(); }
+	await older;
+	assert.equal((manager as any).panelPromptRefs.get(key).promptUuid, draft.promptUuid);
+	await (disk as any).activeTaskWriteQueue;
+	assert.equal(JSON.parse(readFileSync(join(disk.getStorageDirectoryPath(), 'task-active.json'), 'utf8')), null);
+	assert.ok(panel.postedMessages.some((message: any) => message.type === 'promptLoadingCancelled'));
+	const closed: string[] = [];
+	manager.onDidCloseDraft(uuid => closed.push(uuid));
+	panel.dispose();
+	await (manager as any).pendingEditorClose;
+	assert.deepEqual(closed, [draft.promptUuid]);
+});
+
+/** Неоднозначный UUID временной строки не создаёт форму поверх двух существующих папок. */
+test('opening an ambiguous draft leaves the current editor and both folders untouched', async t => {
+	const { manager, disk, key, draft, sendSave } = await createDiskEditor(t, false);
+	await sendSave(draft, 'save', 1);
+	const saved = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const folder = join(disk.getStorageDirectoryPath(), 'second');
+	mkdirSync(folder);
+	writeFileSync(join(folder, 'config.json'), JSON.stringify({ ...saved, id: 'second', title: 'Second' }));
+	await manager.openPrompt('__new__');
+	const current = (manager as any).panelPromptRefs.get(key);
+	await manager.openPrompt({ id: '__new__', promptUuid: saved.promptUuid });
+	assert.equal((manager as any).panelPromptRefs.get(key), current);
+	assert.ok(vscodeNotices.some(n => n.message.includes('несколько папок')));
+	assert.equal((await disk.getPrompt(saved.id))?.content, saved.content);
+	assert.equal((await disk.getPrompt('second'))?.title, 'Second');
+});
+
+/** Закрытие во время обновления списков сохраняет поля формы и освобождает вкладку без резервной копии. */
+test('closing during a language list refresh saves the prompt without reopening a recovery document', async t => {
+	const { manager, disk, remote, panel, bootId, draft, sendSave } = await createDiskEditor(t, false);
+	await sendSave(draft, 'first', 1);
+	const saved = (await disk.getPromptByUuid(draft.promptUuid))!;
+	const edited = { ...saved, notes: 'Edited before close', languages: ['Go'], frameworks: ['Gin'] };
+
+	const entered = createDeferred<void>();
+	const release = createDeferred<void>();
+	t.after(() => release.resolve());
+	const list = disk.listPrompts.bind(disk);
+	disk.listPrompts = async (...args) => {
+		disk.listPrompts = list;
+		entered.resolve();
+		await release.promise;
+		return list(...args);
+	};
+	const editing = panel.emitMessage({ type: 'markDirty', dirty: true, localRevision: 2, bootId,
+		promptId: saved.id, prompt: edited });
+	await entered.promise;
+	panel.dispose();
+	release.resolve();
+	await Promise.all([editing, (manager as any).pendingEditorClose]);
+
+	const persisted = (await remote.getPrompt(saved.id))!;
+	assert.equal(persisted.notes, edited.notes);
+	assert.deepEqual(persisted.languages, edited.languages);
+	assert.deepEqual(persisted.frameworks, edited.frameworks);
+	assert.deepEqual(vscodeNotices.filter(notice => notice.kind === 'error'), []);
+	assert.equal(vscodeActiveTextEditor, undefined);
+});
+
 /** Временная занятость допускает один повтор, постоянный отказ сохраняет восстанавливаемый JSON отдельно. */
-test('closing retries a busy write once and preserves the full draft when storage still fails', async t => {
-	for (const mode of ['transient', 'persistent', 'recovery-storage-unavailable']) {
+test('closing waits for a pending save, retries a busy write once and preserves the draft on failure', async t => {
+	for (const mode of ['success', 'transient', 'persistent', 'recovery-storage-unavailable']) {
 		await t.test(mode, async t => {
 			const { manager, disk, remote, panel, root, draft, sendSave } = await createDiskEditor(t, false);
 			const { StateService } = await importEditorPanelManager();
@@ -6318,7 +6461,9 @@ test('closing retries a busy write once and preserves the full draft when storag
 			let writes = 0;
 			disk.savePrompt = async (prompt, options) => {
 				if (++writes === 1) { entered.resolve(); await release.promise; }
-				if (writes === 1 || mode !== 'transient') { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); }
+				if (mode !== 'success' && (writes === 1 || mode !== 'transient')) {
+					throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+				}
 				return write(prompt, options);
 			};
 			const saving = sendSave(edited, 'last', 2);
@@ -6327,7 +6472,7 @@ test('closing retries a busy write once and preserves the full draft when storag
 			release.resolve();
 			await saving;
 			await (manager as any).pendingEditorClose;
-			assert.equal(writes, 2);
+			assert.equal(writes, mode === 'success' ? 1 : 2);
 			const stored = (await remote.getPrompt(saved.id))!;
 			if (mode === 'recovery-storage-unavailable') {
 				assert.equal(stored.content, saved.content);
@@ -6338,6 +6483,8 @@ test('closing retries a busy write once and preserves the full draft when storag
 				assert.equal(dirname(uri.fsPath), join(root, 'private', 'prompt-recovery'));
 				assert.deepEqual(JSON.parse(readFileSync(uri.fsPath, 'utf8')), edited);
 			} else {
+				assert.equal(vscodeActiveTextEditor, undefined);
+				assert.deepEqual(vscodeNotices.filter(notice => notice.kind === 'error'), []);
 				assert.equal(stored.content, edited.content);
 				assert.deepEqual(stored.projects, edited.projects);
 				assert.equal(stored.notes, edited.notes);

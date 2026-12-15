@@ -4,6 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import MarkdownIt from 'markdown-it';
 import { buildChatMessage } from '../src/utils/chatMessageBuilder.js';
 import type { ChatMessageContext } from '../src/utils/chatMessageBuilder.js';
 import type { Prompt } from '../src/types/prompt.js';
@@ -12,6 +13,7 @@ import { createDefaultPrompt } from '../src/types/prompt.js';
 /** Создаёт минимальный контекст для тестов */
 function makeContext(overrides?: Partial<ChatMessageContext>): ChatMessageContext {
 	return {
+		workspaceName: '',
 		promptDirectory: '/workspace/.vscode/prompt-manager/test-prompt',
 		promptFilePath: '/workspace/.vscode/prompt-manager/test-prompt/prompt.md',
 		chatMemoryDirectory: '/workspace/.vscode/prompt-manager/chat-memory',
@@ -123,6 +125,54 @@ test('buildChatMessage title with and without taskNumber', () => {
 		'en',
 	);
 	assert.ok(taskOnly.startsWith('# Task № 99'), 'только taskNumber без title');
+});
+
+/** Для всех целей и режимов инструкция передаёт полную шапку, а метаданные сохраняют исходное название. */
+test('buildChatMessage задаёт точное название чата для каждой цели в Agent и Plan', () => {
+	// Выбранные проекты отличаются от имени окна. Разметка, регистр и пробелы входят в само название.
+	const title = 'Исправить  `MyAPI` | **API** ' + 'я'.repeat(220);
+	const ctx = makeContext({ workspaceName: ' My.App ', effectiveProjectNames: ['api', 'web'] });
+	for (const chatTarget of ['copilot', 'codex', 'claude', 'kilo', 'opencode-cli'] as const) {
+		for (const chatMode of ['agent', 'plan'] as const) {
+			const prompt = makePrompt({ title, taskNumber: 'tRe-007', chatMode, chatTarget });
+			const message = buildChatMessage(prompt, ctx, 'ru');
+			assert.equal(message.split('## Название чата\n').length, 2);
+			assert.match(message, /обязательно задай этому чату название/);
+			assert.ok(message.includes(`\n\n\`\`\`\nMY.APP | tRe-007 | ${title}\n\`\`\`\n\n## Режим работы`));
+			assert.ok(message.includes(`- **Prompt title**: ${title}\n`));
+		}
+	}
+});
+
+/** Проверяет структуру разобранного сообщения, включая названия, похожие на начало блока кода. */
+test('buildChatMessage использует те же резервные подписи, что и шапка редактора', () => {
+	// Текст внутри незакрытого блока тоже проходит проверку по подстроке, но не создаёт заголовков.
+	const markdown = new MarkdownIt();
+	for (const [workspaceName, taskNumber, title, id, expected] of [
+		['ext', '', 'Без номера', 'old', 'EXT | Без номера'],
+		['ext', '007', '', 'old', 'EXT | 007'],
+		['ext', '', '', 'old', 'EXT | old'],
+		['', '175', 'Название', 'old', '175 | Название'],
+		['', '', '', '', 'New Prompt'],
+		['', '', '```', '', '```'],
+		['ext', '007', '```ts', 'old', 'EXT | 007 | ```ts'],
+		['', '', '~~~~', 'old', '~~~~'],
+		['ext', '', '  ~~~js', 'old', 'EXT | ~~~js'],
+		['a\nb', '', 'First\r\n## Second', '', 'A B | First ## Second'],
+		['ext', '', 'First\n~~~js', 'old', 'EXT | First ~~~js'],
+		['ext', '007\n```', 'Example', 'old', 'EXT | 007 ``` | Example'],
+	]) {
+		const message = buildChatMessage(makePrompt({ id, title, taskNumber }), makeContext({ workspaceName }), 'en');
+		assert.match(message, /## Chat title\n\nAt the start of the task, set the title of this chat/);
+		const block = message.match(/\n(`{3}|~{3})\n([^\n]+)\n\1\n\n## Work mode/);
+		assert.equal(block?.[2], expected);
+		assert.notEqual(block?.[1], expected);
+		const tokens = markdown.parse(message, {});
+		const sections = tokens.filter((_, index) => tokens[index - 1]?.type === 'heading_open').map(t => t.content);
+		assert.deepEqual(sections.slice(1, 3), ['Chat title', 'Work mode']);
+		assert.equal(sections.at(-1), 'Mandatory condition');
+		assert.deepEqual(tokens.filter(t => t.type === 'fence').map(t => t.content), [expected + '\n']);
+	}
 });
 
 // ---- Тест: режим Agent vs Plan ----

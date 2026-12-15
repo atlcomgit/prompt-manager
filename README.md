@@ -261,8 +261,8 @@ Support: Github Copilot Chat, Codex, Kilo Code, OpenCode CLI, and Claude Code (p
   Длинный текст OpenCode может показать меткой `[Pasted ~N lines]`: нажмите на неё, чтобы раскрыть текст в поле.
   Каждый файл и текст промпта начинаются с новой строки. Суффикс `#1` у файла — штатная метка начала с первой строки.
   Поддерживается полная вставка без свёртки; после нового запуска отправка из старого терминала не очищает новый план.
-  Название терминала и сессии имеет формат `Номер | Название`, без номера — только название.
-  Терминал именуется сразу, сессия — после подтверждённой первой отправки.
+  Терминал сразу получает короткую подпись `Номер | Название` или только название, если номера нет.
+  После подтверждения первой отправки сессия получает полный заголовок из шапки промпта.
   Переименование не задерживает подтверждение отправки; его ошибка не повторяет запрос.
   Подробнее: [правила OpenCode CLI](docs/rules/Чаты/OpenCode_CLI_171.md).
 - **Claude Code (partial integration).** Opens prepared text in the installed Claude extension's sidebar for manual sending;
@@ -277,11 +277,17 @@ Support: Github Copilot Chat, Codex, Kilo Code, OpenCode CLI, and Claude Code (p
   нельзя подтвердить, поэтому уведомление предлагает отправить текст вручную. Останавливайте запрос внутри Claude.
   Настройка `claudeCode.preferredLocation` переключается на `sidebar` с сохранением её уровня workspace/global;
   уже открытые вкладки не закрываются автоматически и могут переиспользоваться самим Claude.
+  Новый чат запоминает имя рабочей области при запуске. Если открыть папку в другой области,
+  исходный префикс сохранится. При сбое переименование повторится при следующей сверке без повторной отправки задачи.
   Сквозная проверка ещё не проведена.
 - **Prompt Editor** for context, files, chat launch, Git-aware execution, plan, and report. Prompt-dashboard cards can be collapsed and reordered from their headers, hidden cards pause their own refresh and AI review work until reopened, the `⋯` menu next to the refresh button lists every widget and hides unchecked ones for all workspaces (hidden widgets load no data until shown again), restored prompt tabs are rebound to the singleton editor after VS Code reload so a stale duplicate webview does not keep a broken save loop, and the prompt-page `AI model` picker mirrors the promoted Copilot Chat picker list instead of flattening the whole catalog, restores visible Custom Endpoint entries from VS Code's cached model catalog when needed, and respects provider-scoped models or whole groups hidden in the VS Code picker, including a model that was already saved on the prompt. When Kilo Code or OpenAI Codex is selected as the target chat, the AI model picker is hidden, Chat Mode stays available, and a per-prompt Xdotool autostart flag is shown. Карточки prompt-dashboard можно сворачивать и переставлять из шапки; скрытые карточки не обновляются и не запускают AI review, пока их снова не раскроют, меню `⋯` рядом с кнопкой обновления показывает все виджеты и скрывает виджеты со снятой отметкой во всех рабочих областях (скрытый виджет не загружает данные, пока его снова не покажут), восстановленная после перезапуска вкладка редактора снова привязывается к singleton-странице и не создаёт вторую нерабочую webview, а поле `Модель ИИ` повторяет promoted-список Copilot Chat picker вместо полного каталога, восстанавливает видимые Custom Endpoint модели из cached catalog при необходимости и не подтягивает provider-scoped модели из скрытых в самом VS Code групп, даже если такая модель уже была сохранена в промпте. Если целевым чатом выбран Kilo Code или OpenAI Codex, поле модели ИИ скрывается, `Режим чата` остаётся доступным, а флаг автостарта через Xdotool показывается для конкретного промпта.
   В шапке страницы видно, к какой рабочей области относится открытый промпт. Например,
   для файла `ext.code-workspace` заголовок выглядит как `EXT | 175 | Добавить рабочую область в шапку промпта`.
   Если у задачи нет номера, шапка показывает `EXT | Название`.
+  Нажмите «Начать чат». В режимах Agent и Plan первое сообщение содержит раздел «Название чата»
+  с полным заголовком из шапки и просьбой сохранить его без изменений. Даже если на экране видна
+  только часть длинного названия, в сообщение оно попадает целиком. Фактическое переименование
+  зависит от возможностей выбранного чата.
 - **Editor layout and Settings Sync.** Reorder sections on Main and Process with the header handle or arrow keys.
   Both orders and all widget preferences are shared; only Main section expansion is global.
   На обеих вкладках разделы можно переставлять за ручку в шапке, стрелками или Home/End; Escape отменяет перенос.

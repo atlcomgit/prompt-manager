@@ -1142,6 +1142,8 @@ const en: Record<string, string> = {
 
 	// --- Chat message builder ---
 	'chatMessage.task': 'Task',
+	'chatMessage.chatTitle': 'Chat title',
+	'chatMessage.chatTitleInstruction': 'At the start of the task, set the title of this chat to the exact text below. Preserve the wording, capitalization, spaces and separators. Do not shorten or rephrase it.',
 	'chatMessage.workMode': 'Work mode',
 	'chatMessage.workModeAgent': '**Agent** — Proceed with implementation immediately, without preliminary planning.',
 	'chatMessage.workModePlan': '**Plan** — Create a detailed implementation plan first, do not start implementation, while waiting for my command.',
@@ -2300,6 +2302,8 @@ const ru: Record<string, string> = {
 
 	// --- Chat message builder ---
 	'chatMessage.task': 'Задача',
+	'chatMessage.chatTitle': 'Название чата',
+	'chatMessage.chatTitleInstruction': 'При запуске задачи обязательно задай этому чату название, указанное ниже. Сохрани регистр, пробелы и разделители. Не сокращай и не перефразируй название.',
 	'chatMessage.workMode': 'Режим работы',
 	'chatMessage.workModeAgent': '**Agent** — Приступай к реализации задачи сразу, без предварительного планирования.',
 	'chatMessage.workModePlan': '**Plan** — Составь детальный план реализации, не приступай к выполнению, пока я не дам команду. Также спроси у меня уточнения по задаче, если они нужны для плана.',

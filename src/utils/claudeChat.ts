@@ -58,8 +58,12 @@ export function normalizeClaudeChatState(value: unknown): ClaudeChatState | unde
 		const previous = sessions.get(sessionId);
 		if (previous && previous.projectPath !== projectPath) conflicted.add(sessionId);
 		const completionHandledAt = isMilliseconds(binding.completionHandledAt) ? binding.completionHandledAt : undefined;
+		// При повторе привязки не затираем область запуска неполной копией той же сессии.
+		const workspaceName = previous?.workspaceName
+			?? (typeof binding.workspaceName === 'string' ? binding.workspaceName : undefined);
 		sessions.set(sessionId, {
 			sessionId, projectPath,
+			...(workspaceName !== undefined ? { workspaceName } : {}),
 			accountedMs: Math.max(previous?.accountedMs ?? 0, binding.accountedMs),
 			...(completionHandledAt !== undefined || previous?.completionHandledAt !== undefined
 				? { completionHandledAt: Math.max(previous?.completionHandledAt ?? 0, completionHandledAt ?? 0) } : {}),
@@ -74,6 +78,7 @@ export function normalizeClaudeChatState(value: unknown): ClaudeChatState | unde
 			.map(normalizeClaudeChatProjectPath).filter((item): item is string => item !== undefined))];
 		if (isClaudeChatLaunchMarker(launch.marker) && isMilliseconds(launch.startedAt) && projectPaths.length > 0) {
 			result.pendingLaunch = { marker: launch.marker, projectPaths, startedAt: launch.startedAt };
+			if (typeof launch.workspaceName === 'string') result.pendingLaunch.workspaceName = launch.workspaceName;
 		}
 	}
 	return result;

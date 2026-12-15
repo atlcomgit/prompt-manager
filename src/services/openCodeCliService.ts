@@ -15,8 +15,10 @@ export type OpenCodeTerminalHost = Pick<typeof vscode.window,
 export interface OpenCodeCliRequest {
 	/** Стабильная принадлежность терминала переживает переименование папки промпта. */
 	promptUuid: string;
-	/** Общее название терминала и сессии: «Номер | Название», без номера — только название. */
+	/** Название сессии из шапки промпта. */
 	title: string;
+	/** Короткая подпись терминала без имени рабочей области. */
+	terminalTitle?: string;
 	/** Абсолютный каталог на хосте Extension Host. */
 	cwd: string;
 	/** Готовый общий текст задачи без изменения модели и разрешений CLI. */
@@ -177,7 +179,7 @@ export class OpenCodeCliService {
 			server.on('connection', socket => this.connectEditor(active, socket));
 			const address = server.address();
 			if (!address || typeof address === 'string') throw new Error('OpenCode CLI: IDE-соединение недоступно.');
-			const terminal = this.host.createTerminal({ name: request.title, cwd: request.cwd,
+			const terminal = this.host.createTerminal({ name: request.terminalTitle ?? request.title, cwd: request.cwd,
 				shellPath: '/bin/bash', env: { [TERMINAL_UUID_KEY]: request.promptUuid,
 					OPENCODE_EDITOR_SSE_PORT: String(address.port), CLAUDE_CODE_SSE_PORT: null } });
 			active.terminal = terminal;

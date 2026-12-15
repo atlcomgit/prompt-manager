@@ -228,14 +228,15 @@ test('OpenCode preserves the whole expanded quick command without submitting it'
 }));
 
 /** Название не попадает в shell; обновление метаданных относится только к подтверждённому session ID. */
-test('OpenCode applies the same exact title to terminal and submitted session', async () => withContext(async request => {
+test('OpenCode сохраняет короткую подпись терминала и полное название сессии', async () => withContext(async request => {
 	const { service, sessions, apiCalls } = fixture();
-	const title = '172 | Проверка "Kilo" $(literal) `code`';
+	const terminalTitle = '172 | Проверка "Kilo" $(literal) `code`';
+	const title = `EXT | ${terminalTitle}`;
 	try {
-		assert.equal((await service.start({ ...request, title, autoStart: true })).dispatched, true);
+		assert.equal((await service.start({ ...request, title, terminalTitle, autoStart: true })).dispatched, true);
 		// Подмена API завершается в микрозадачах, уже после независимого результата доставки.
 		await new Promise<void>(resolve => setImmediate(resolve));
-		assert.equal(sessions[0].options.name, title);
+		assert.equal(sessions[0].options.name, terminalTitle);
 		assert.equal(sessions[0].title, title);
 		assert.equal(sessions[0].renames, 1);
 		assert.equal(sessions[0].enters, 1);

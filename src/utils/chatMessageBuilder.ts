@@ -6,9 +6,12 @@
 import { translate } from '../i18n/translations';
 import type { Prompt } from '../types/prompt';
 import { isKeepCurrentChatModel } from '../constants/ai';
+import { formatPromptHeaderTitle, normalizeChatTitle, normalizePromptTaskNumber } from './promptTitle.js';
 
 /** Метаданные контекста для формирования сообщения чата */
 export interface ChatMessageContext {
+	/** Короткое имя рабочей области из шапки редактора, независимо от выбранных проектов. */
+	workspaceName: string;
 	/** Абсолютный путь к папке промпта */
 	promptDirectory: string;
 	/** Абсолютный путь к файлу prompt.md */
@@ -26,7 +29,7 @@ export interface ChatMessageContext {
 }
 
 /**
- * Формирует структурированное Markdown-сообщение для отправки в чат VS Code.
+ * Формирует стартовое сообщение с названием чата для всех целей и режимов. Тесты в chatMessageBuilder.test.ts.
  * Все заголовки секций локализуются через translate(locale, key).
  */
 export function buildChatMessage(
@@ -46,6 +49,12 @@ export function buildChatMessage(
 	// --- Главный заголовок ---
 	lines.push(buildTitle(prompt, t));
 	lines.push('');
+
+	// Отдельная строка кода сохраняет разделители и пробелы, даже если название содержит разметку.
+	const chatTitle = formatPromptHeaderTitle(prompt, context.workspaceName, t('editor.newPrompt'));
+	const fence = chatTitle.startsWith('```') ? '~~~' : '```';
+	lines.push(`## ${t('chatMessage.chatTitle')}`, '', t('chatMessage.chatTitleInstruction'), '');
+	lines.push(fence, chatTitle, fence, '');
 
 	// --- Режим работы ---
 	lines.push(`## ${t('chatMessage.workMode')}`);
@@ -125,11 +134,12 @@ function normalizeChatMessageProjectNames(projectNames: string[]): string[] {
  * Формирует главный заголовок сообщения.
  * Всегда начинается с "# Задача".
  * Если есть taskNumber — "# Задача № N", иначе — "# Задача".
- * Title выводится отдельной строкой ниже заголовка.
+ * Строка названия не должна открывать блок кода перед инструкциями. См. chatMessageBuilder.test.ts.
  */
 function buildTitle(prompt: Prompt, t: (key: string) => string): string {
-	const titleText = (prompt.title || '').trim();
-	const taskNum = (prompt.taskNumber || '').trim();
+	// Экранируем только начало ограды. В самом блоке с именем чата остаётся исходная строка.
+	const titleText = normalizeChatTitle(prompt.title || '').replace(/^(`{3}|~{3})/, '\\$1');
+	const taskNum = normalizeChatTitle(normalizePromptTaskNumber(prompt.taskNumber));
 
 	/* Формируем заголовок первого уровня */
 	const heading = taskNum
@@ -181,8 +191,10 @@ function buildContextSections(
 	if (prompt.id) {
 		metadata.push(`- **Prompt ID**: ${prompt.id}`);
 	}
-	if (prompt.title) {
-		metadata.push(`- **Prompt title**: ${prompt.title}`);
+	// Многострочное название из файла не должно открывать блок Markdown посреди метаданных.
+	const title = normalizeChatTitle(prompt.title || '');
+	if (title) {
+		metadata.push(`- **Prompt title**: ${title}`);
 	}
 	if (context.promptDirectory) {
 		metadata.push(`- **Prompt directory**: ${context.promptDirectory}`);
@@ -231,8 +243,9 @@ function buildContextSections(
 
 	// ### Задача и Git
 	const taskGit: string[] = [];
-	if (prompt.taskNumber) {
-		taskGit.push(`- **Task**: ${prompt.taskNumber}`);
+	const taskNumber = normalizeChatTitle(normalizePromptTaskNumber(prompt.taskNumber));
+	if (taskNumber) {
+		taskGit.push(`- **Task**: ${taskNumber}`);
 	}
 	if (prompt.branch) {
 		taskGit.push(`- **Branch**: ${prompt.branch}`);

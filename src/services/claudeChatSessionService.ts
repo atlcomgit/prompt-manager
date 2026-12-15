@@ -49,8 +49,12 @@ interface CachedTranscript {
 
 /** Безопасно подтверждённая принадлежность файла без восстановления времени и цепочек компактации. */
 interface SessionIdentity {
+	/** Размер проверенного файла в байтах до записи новой подписи. */
+	sizeBytes: number;
 	/** Есть сообщения именно указанного UUID, а не только заголовок или пустой файл. */
 	hasMessages: boolean;
+	/** Последняя подпись остаётся доступна и после компактации истории. */
+	customTitle?: string;
 	/** Первый обычный запрос нужен только для корреляции нового запуска. */
 	firstUser?: ClaudeChatTranscriptAnalysis['firstUser'];
 }
@@ -125,21 +129,40 @@ export class ClaudeChatSessionService {
 		return analysis?.firstUser ? { ...analysis.snapshot } : undefined;
 	}
 
-	/** Подтверждает существование и принадлежность файла даже при неподдержанной истории длительностей. */
-	async hasSession(binding: ClaudeChatSessionBinding): Promise<boolean> {
+	/** Проверяет принадлежность файла отдельно от расчёта времени. См. claudeChatSessionService.test.ts. */
+	private async readIdentity(binding: ClaudeChatSessionBinding): Promise<SessionIdentity | undefined> {
 		this.assertActive();
 		if (!isClaudeChatSessionId(binding.sessionId)) throw new ClaudeChatSessionError('invalid-state', 'Некорректный UUID Claude.');
 		const identity = await this.readTranscript(await this.projectPath(binding.projectPath), binding.sessionId, true);
-		return identity?.hasMessages === true;
+		return identity?.hasMessages ? identity : undefined;
 	}
 
-	/** Единственная мутация передаётся публичному SDK после проверки идентификатора и существующего файла. */
+	/** Подтверждает существование основной сессии. См. claudeChatSessionService.test.ts. */
+	async hasSession(binding: ClaudeChatSessionBinding): Promise<boolean> {
+		return Boolean(await this.readIdentity(binding));
+	}
+
+	/** Возвращает название для фоновой сверки, когда длительности недоступны. См. claudeChatSessionService.test.ts. */
+	async readSessionTitle(binding: ClaudeChatSessionBinding): Promise<string | undefined> {
+		return (await this.readIdentity(binding))?.customTitle;
+	}
+
+	/** Передаёт SDK полное однострочное имя проверенной сессии. См. claudeChatSessionService.test.ts. */
 	async renameSession(binding: ClaudeChatSessionBinding, title: string): Promise<void> {
-		if (typeof title !== 'string' || !title.trim() || title.length > 1_000 || /[\x00-\x1f\x7f]/.test(title)) {
-			throw new ClaudeChatSessionError('invalid-state', 'Название сессии Claude должно быть непустой строкой.');
+		if (typeof title !== 'string' || !title.trim() || /[\x00-\x1f\x7f\u2028\u2029]/.test(title)) {
+			throw new ClaudeChatSessionError('invalid-state', 'Название сессии Claude должно быть непустой строкой без управляющих символов.');
 		}
-		if (!await this.hasSession(binding)) throw new ClaudeChatSessionError('invalid-state', 'Сессия Claude не найдена.');
-		await this.callSdk('renameSession', [binding.sessionId, title.trim(), { dir: await this.projectPath(binding.projectPath) }]);
+		const identity = await this.readIdentity(binding);
+		if (!identity) throw new ClaudeChatSessionError('invalid-state', 'Сессия Claude не найдена.');
+		// SDK дописывает JSON в UTF-8 с одним LF. Ограничения чтения действуют и на новую строку, и на весь файл.
+		const customTitle = title.trim();
+		if (customTitle.length > MAX_LINE_BYTES) this.largeLine();
+		const lineBytes = Buffer.byteLength(JSON.stringify({ type: 'custom-title', customTitle, sessionId: binding.sessionId }));
+		if (lineBytes > MAX_LINE_BYTES) this.largeLine();
+		if (identity.sizeBytes + lineBytes + 1 > MAX_TRANSCRIPT_BYTES) {
+			throw new ClaudeChatSessionError('unsupported-transcript', 'После переименования история превысит допустимый размер.');
+		}
+		await this.callSdk('renameSession', [binding.sessionId, customTitle, { dir: await this.projectPath(binding.projectPath) }]);
 		this.cache.clear();
 	}
 
@@ -338,7 +361,7 @@ export class ClaudeChatSessionService {
 			if (statSignature(await handle.stat({ bigint: true })) !== signature
 				|| await realpath(filename) !== filename || await this.storageDirectory(project) !== directory) this.unsafePath();
 			const parser = new ClaudeChatTranscriptAccumulator(sessionId);
-			const identity: SessionIdentity = { hasMessages: false };
+			const identity: SessionIdentity = { hasMessages: false, sizeBytes: Number(initial.size) };
 			let timingError: ClaudeChatSessionError | undefined;
 			let sawSidechain = false;
 			// Буфер и незаконченная строка ограничены независимо от полного размера transcript.
@@ -369,7 +392,9 @@ export class ClaudeChatSessionService {
 							throw new ClaudeChatSessionError('not-main-session', 'Копия сессии не подтверждает новый запуск.');
 						}
 						if (record.isSidechain || record.teamName || record.agentId) sawSidechain = true;
-						else if (record.type === 'user' || record.type === 'assistant') {
+						else if (record.type === 'custom-title' && typeof record.customTitle === 'string') {
+							identity.customTitle = record.customTitle;
+						} else if (record.type === 'user' || record.type === 'assistant') {
 							if (record.sessionId !== sessionId || !isClaudeChatSessionId(record.uuid)) this.unsafePath();
 							identity.hasMessages = true;
 							identity.firstUser ??= getClaudeChatHumanUser(record);

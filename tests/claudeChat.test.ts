@@ -67,6 +67,19 @@ test('Claude state normalizes duplicates without losing accounted time or comple
 	assert.deepEqual(normalizeClaudeChatState({ sessions: [], pendingLaunch: { marker: 'random' } }), { sessions: [] });
 });
 
+/** Отсутствие поля у старой привязки отличается от запуска в окне без имени. */
+test('Claude сохраняет область запуска при повторном чтении и объединении привязок', () => {
+	const pendingLaunch = { marker: createClaudeChatLaunchMarker(SESSION), startedAt: BASE,
+		projectPaths: ['/testing/project'], workspaceName: 'My.App' };
+	const existing = { sessionId: SESSION, projectPath: '/testing/project', accountedMs: 100 };
+	for (const workspaceName of ['ext', '']) {
+		const session = { ...existing, workspaceName };
+		const result = normalizeClaudeChatState({ sessions: [session, existing], pendingLaunch });
+		assert.deepEqual(result, { sessions: [session], pendingLaunch });
+		assert.deepEqual(normalizeClaudeChatState(JSON.parse(JSON.stringify(result))), result);
+	}
+});
+
 /** Один UUID в разных scope нельзя молча выбрать или начислить дважды. */
 test('Claude state rejects conflicting project bindings and unsafe pending paths', () => {
 	assert.deepEqual(normalizeClaudeChatState({ sessions: [

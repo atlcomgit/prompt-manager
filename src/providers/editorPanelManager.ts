@@ -100,6 +100,7 @@ import {
 	getProjectInstructionsFilePath,
 } from '../utils/chatContextFiles.js';
 import { buildChatMessage } from '../utils/chatMessageBuilder.js';
+import { formatPromptHeaderTitle, normalizeChatTitle, normalizePromptTaskNumber } from '../utils/promptTitle.js';
 import { splitCodexPasteText } from '../utils/codexClipboard.js';
 import { buildCodexRequestFileContent, CODEX_REQUEST_FILE_NAME } from '../utils/codexRequestFile.js';
 import type { ChatMessageContext } from '../utils/chatMessageBuilder.js';
@@ -433,8 +434,8 @@ export class EditorPanelManager {
 	/** Объединяет файловые события и исключает двойной запуск одного промпта. */
 	private readonly claudeChatRefreshes = new Map<string, Promise<{ totalMs: number; sessionsCount: number; completionOk: boolean }>>();
 	private readonly claudeChatLaunches = new Set<string>();
-	/** Повторное событие не теряется между чтением transcript и фиксацией результата. */
-	private readonly claudeChatRefreshAgain = new Set<string>();
+	/** Сверки идут по очереди для UUID, но каждая папка сохраняет собственный признак изменения названия. */
+	private readonly claudeChatRefreshAgain = new Map<string, Map<string, boolean>>();
 	/** Не требует повторного разбора времени только ради уже применённого заголовка. */
 	private readonly claudeChatRenamedTitles = new Map<string, string>();
 	private _onDidSave = new vscode.EventEmitter<string>();
@@ -2491,7 +2492,7 @@ export class EditorPanelManager {
 			throw new Error('Для запуска Codex с Full Access требуется доверенная рабочая область VS Code.');
 		}
 		const session = await this.copilotCodexSessionService.prepare(
-			prompt.title,
+			this.buildChatSessionRenameTitle(prompt),
 			// Readonly-проекты остаются контекстом рабочей области, как при обычном новом чате VS Code.
 			[...this.workspaceService.getWorkspaceFolderPaths(true).values()],
 		);
@@ -2599,11 +2600,12 @@ export class EditorPanelManager {
 		})));
 	}
 
-	/** Открывает новый диалог с точной корреляцией, не выдавая заполнение поля за приём запроса. */
+	/** Запоминает область до ручной отправки запроса Claude. См. editorPanelManager.test.ts. */
 	private async dispatchClaudeChatTarget(
 		prompt: Prompt,
 		query: string,
 		fileUris: vscode.Uri[],
+		workspaceName: string,
 	): Promise<ExternalChatDispatchResult> {
 		const key = prompt.promptUuid || prompt.id;
 		if (this.claudeChatLaunches.has(key)) {
@@ -2615,6 +2617,7 @@ export class EditorPanelManager {
 			this.getClaudeChatService();
 			const pendingLaunch = {
 				marker: createClaudeChatLaunchMarker(randomUUID()),
+				workspaceName,
 				projectPaths: [...await this.getClaudeWorkspacePaths()],
 				startedAt: Date.now(),
 			};
@@ -2725,14 +2728,19 @@ export class EditorPanelManager {
 		}
 	}
 
-	/** Начисляет только новые длительности Claude, не теряя ручное время и параллельные сохранения. */
+	/** Сверяет время и подпись каждой привязки с её исходной областью. См. editorPanelManager.test.ts. */
 	private refreshClaudePrompt(
 		identity: Pick<Prompt, 'id' | 'promptUuid'>,
+		titleChanged = false,
 	): Promise<{ totalMs: number; sessionsCount: number; completionOk: boolean }> {
-		const key = identity.promptUuid || identity.id;
+		const { id, promptUuid } = identity;
+		const key = promptUuid || id;
 		const running = this.claudeChatRefreshes.get(key);
 		if (running) {
-			this.claudeChatRefreshAgain.add(key);
+			// Событие наблюдателя не отменяет одновременную правку той же папки.
+			const pending = this.claudeChatRefreshAgain.get(key) ?? new Map<string, boolean>();
+			pending.set(id, titleChanged || pending.get(id) === true);
+			this.claudeChatRefreshAgain.set(key, pending);
 			return running;
 		}
 		const operation = (async () => {
@@ -2751,7 +2759,10 @@ export class EditorPanelManager {
 			const allowed = await this.getClaudeWorkspacePaths();
 			const pending = observedState.pendingLaunch;
 			const pendingIsAllowed = pending?.projectPaths.every(projectPath => allowed.has(path.resolve(projectPath)));
-			const found = pending && pendingIsAllowed ? await service.findSession(pending) : undefined;
+			// Сохраняем область и при отказе SDK. Следующая сверка повторит переименование без отправки задачи.
+			const match = pending && pendingIsAllowed ? await service.findSession(pending) : undefined;
+			const found = match && pending?.workspaceName !== undefined
+				? { ...match, workspaceName: pending.workspaceName } : match;
 			if (found) {
 				observedState.sessions = [found, ...observedState.sessions.filter(session => session.sessionId !== found.sessionId)];
 			}
@@ -2763,14 +2774,20 @@ export class EditorPanelManager {
 					this.reportClaudeTrackingError(error);
 					return undefined;
 				});
-				const title = this.buildChatSessionRenameTitle(initial);
-				if (title && snapshot?.customTitle !== title && this.claudeChatRenamedTitles.get(session.sessionId) !== title) {
-					try {
+				// Ошибка форматирования или переименования не мешает учёту времени этого и остальных чатов.
+				if (snapshot) { snapshots.set(session.sessionId, snapshot); }
+				try {
+					// У прежних привязок нет сведений об области. До явной правки сохраняем существующую подпись.
+					const currentTitle = snapshot ? snapshot.customTitle : await service.readSessionTitle(session);
+					if (session.workspaceName === undefined && currentTitle && !titleChanged) continue;
+					const title = session.workspaceName === undefined
+						? this.buildShortPromptTitle(initial)
+						: formatPromptHeaderTitle(initial, session.workspaceName);
+					if (title && currentTitle !== title && this.claudeChatRenamedTitles.get(session.sessionId) !== title) {
 						await service.renameSession(session, title);
 						this.claudeChatRenamedTitles.set(session.sessionId, title);
-					} catch (error) { this.reportClaudeTrackingError(error); }
-				}
-				if (snapshot) { snapshots.set(session.sessionId, snapshot); }
+					}
+				} catch (error) { this.reportClaudeTrackingError(error); }
 			}
 			let completedPrompt: Prompt | undefined;
 			let completedSessionId = '';
@@ -2831,9 +2848,18 @@ export class EditorPanelManager {
 		this.claudeChatRefreshes.set(key, operation);
 		void operation.finally(() => {
 			this.claudeChatRefreshes.delete(key);
-			if (this.claudeChatRefreshAgain.delete(key) && !this.isShuttingDown && this.claudeChatService) {
-				void this.refreshClaudePrompt(identity).catch(error => this.reportClaudeTrackingError(error));
+			// Снимаем одну папку за раз. Остальные дождутся её завершения без параллельных записей одного UUID.
+			const pending = this.claudeChatRefreshAgain.get(key);
+			const next = pending?.entries().next().value;
+			if (!pending || !next || this.isShuttingDown || !this.claudeChatService) {
+				this.claudeChatRefreshAgain.delete(key);
+				return;
 			}
+			const [nextId, pendingTitleChange] = next;
+			pending.delete(nextId);
+			if (!pending.size) this.claudeChatRefreshAgain.delete(key);
+			void this.refreshClaudePrompt({ id: nextId, promptUuid }, pendingTitleChange)
+				.catch(error => this.reportClaudeTrackingError(error));
 		}).catch(() => undefined);
 		return operation;
 	}
@@ -3967,12 +3993,14 @@ export class EditorPanelManager {
 		return { dispatched: true };
 	}
 
+	/** Передаёт интеграции текст и имя области из одного снимка запуска. См. editorPanelManager.test.ts. */
 	private async dispatchExternalChatTarget(
 		chatTarget: PromptChatTarget,
 		prompt: Prompt,
 		query: string,
 		fileUris: vscode.Uri[],
 		commands: string[],
+		workspaceName: string,
 	): Promise<ExternalChatDispatchResult> {
 		if (chatTarget === 'opencode-cli') {
 			return this.dispatchOpenCodeCliChatTarget(prompt, query, fileUris);
@@ -3985,7 +4013,7 @@ export class EditorPanelManager {
 			return this.dispatchCodexChatTarget(prompt, query, fileUris, commands);
 		}
 		if (chatTarget === 'claude') {
-			return this.dispatchClaudeChatTarget(prompt, query, fileUris);
+			return this.dispatchClaudeChatTarget(prompt, query, fileUris, workspaceName);
 		}
 
 		return { dispatched: false };
@@ -4008,7 +4036,7 @@ export class EditorPanelManager {
 		if (!cwd) throw new Error('OpenCode CLI: откройте рабочую область VS Code.');
 		const generation = this.openCodeCliLaunchGenerations.get(prompt.promptUuid);
 		return this.getOpenCodeCliService().start({ promptUuid: prompt.promptUuid,
-			title: this.buildChatSessionRenameTitle(prompt), cwd, query,
+			title: this.buildChatSessionRenameTitle(prompt), terminalTitle: this.buildShortPromptTitle(prompt), cwd, query,
 			files: fileUris.map(uri => uri.fsPath), autoStart: prompt.autoStartOpenCodeChat === true,
 			onWarning: message => {
 				if (!this.isShuttingDown && this.openCodeCliLaunchGenerations.get(prompt.promptUuid) === generation) {
@@ -4094,14 +4122,14 @@ export class EditorPanelManager {
 		return String(match?.[1] || 'local').trim() || 'local';
 	}
 
-	/** Best-effort live title refresh through VS Code's built-in panel session prompt command. */
+	/** Обновляет подпись через /rename, сохраняя пробелы внутри названия. Тесты в editorPanelManager.test.ts. */
 	private async tryRefreshChatSessionTitleInUi(
 		sessionId: string,
 		renameTitle: string,
 		logSuffix: string = '',
 	): Promise<boolean> {
 		const normalizedSessionId = String(sessionId || '').trim();
-		const normalizedTitle = String(renameTitle || '').replace(/\s+/g, ' ').trim();
+		const normalizedTitle = normalizeChatTitle(renameTitle);
 		if (!normalizedSessionId || !normalizedTitle) {
 			return false;
 		}
@@ -4178,13 +4206,19 @@ export class EditorPanelManager {
 		return false;
 	}
 
+	/** Штатное переименование чата сохраняет полный заголовок из сообщения. Тесты в editorPanelManager.test.ts. */
 	private buildChatSessionRenameTitle(prompt: Pick<Prompt, 'id' | 'title' | 'taskNumber'> | null): string {
-		const title = String(prompt?.title || prompt?.id || '').trim();
+		return prompt ? formatPromptHeaderTitle(prompt, this.getPromptHeaderWorkspaceName()) : '';
+	}
+
+	/** Короткая подпись терминала OpenCode и прежних чатов Claude. Тесты в editorPanelManager.test.ts. */
+	private buildShortPromptTitle(prompt: Pick<Prompt, 'id' | 'title' | 'taskNumber'>): string {
+		const title = String(prompt.title || prompt.id || '').trim();
 		if (!title) {
 			return '';
 		}
 
-		const taskNumber = String(prompt?.taskNumber || '').trim();
+		const taskNumber = normalizePromptTaskNumber(prompt.taskNumber).trim();
 		return taskNumber ? `${taskNumber} | ${title}` : title;
 	}
 
@@ -4225,7 +4259,10 @@ export class EditorPanelManager {
 	): Promise<void> {
 		if (prompt?.chatTarget === 'opencode-cli') return;
 		if (prompt?.chatTarget === 'claude') {
-			await this.refreshClaudePrompt(prompt);
+			// Сохранение заметки или статуса не даёт оснований менять старую подпись.
+			const titleChanged = Boolean(previousPrompt
+				&& this.buildShortPromptTitle(prompt) !== this.buildShortPromptTitle(previousPrompt));
+			await this.refreshClaudePrompt(prompt, titleChanged);
 			return;
 		}
 		const normalizedPromptId = String(prompt?.id || '').trim();
@@ -12187,6 +12224,7 @@ export class EditorPanelManager {
 						? this.resolveVisibleWorkspaceProjects(prompt.projects, false)
 						: [];
 					const messageContext: ChatMessageContext = {
+						workspaceName: this.getPromptHeaderWorkspaceName(),
 						promptDirectory,
 						promptFilePath,
 						chatMemoryDirectory,
@@ -12234,7 +12272,9 @@ export class EditorPanelManager {
 					if (chatTarget !== 'copilot') {
 						try {
 							const commands = await vscode.commands.getCommands(true);
-							const dispatchResult = await this.dispatchExternalChatTarget(chatTarget, prompt, query, fileUris, commands);
+							const dispatchResult = await this.dispatchExternalChatTarget(
+								chatTarget, prompt, query, fileUris, commands, messageContext.workspaceName,
+							);
 							if (chatTarget === 'claude') {
 								const latest = await this.storageService.getPrompt(prompt.id) || prompt;
 								if (currentPrompt.id === latest.id && currentPrompt.promptUuid === latest.promptUuid) {

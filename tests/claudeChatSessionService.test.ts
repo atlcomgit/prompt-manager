@@ -134,10 +134,16 @@ test('Claude existence and SDK-only rename remain available when timing is unsup
 		sdk.renameSession = async (...args) => { renamed.push(args); };
 		const service = new ClaudeChatSessionService({ configDir: fixture.configDir }, sdk);
 		try {
-			const original = transcript(fixture.project) + JSON.stringify({ type: 'system', subtype: 'compact_boundary' }) + '\n';
+			// Имя могло измениться уже после записи, на которой прекращается расчёт времени.
+			const original = transcript(fixture.project) + [
+				{ type: 'custom-title', sessionId: SESSION, customTitle: 'Старое имя' },
+				{ type: 'system', subtype: 'compact_boundary' },
+				{ type: 'custom-title', sessionId: SESSION, customTitle: 'Новое имя' },
+			].map(record => JSON.stringify(record)).join('\n') + '\n';
 			await writeFile(fixture.file, original);
 			await assert.rejects(service.readSession(fixture.binding), code('unsupported-transcript'));
 			assert.equal(await service.hasSession(fixture.binding), true);
+			assert.equal(await service.readSessionTitle(fixture.binding), 'Новое имя');
 			await service.renameSession(fixture.binding, '  Проверенное имя  ');
 			assert.deepEqual(renamed, [[SESSION, 'Проверенное имя', { dir: fixture.project }]]);
 			assert.equal(await readFile(fixture.file, 'utf8'), original);
@@ -207,6 +213,26 @@ test('Claude watchers observe new directories and transcript writes without poll
 	});
 });
 
+/** Размер строки учитывает UTF-8 и экранирование JSON. За границей чтения SDK не должен получить запрос. */
+test('Claude проверяет размер записи названия в байтах до изменения истории', async () => {
+	await withFixture(async fixture => {
+		const sdk = adapter();
+		let writes = 0;
+		sdk.renameSession = async () => { writes++; };
+		const service = new ClaudeChatSessionService({ configDir: fixture.configDir }, sdk);
+		try {
+			await writeFile(fixture.file, transcript(fixture.project));
+			// В JSON кавычка занимает два байта, как и буква «я» в UTF-8.
+			const overhead = Buffer.byteLength(JSON.stringify({ type: 'custom-title', sessionId: SESSION, customTitle: '' }));
+			const available = 4 * 1024 * 1024 - overhead;
+			const title = 'я"'.repeat(Math.floor(available / 4)) + 'a'.repeat(available % 4);
+			await service.renameSession(fixture.binding, title);
+			await assert.rejects(service.renameSession(fixture.binding, title + 'b'), code('unsupported-transcript'));
+			assert.equal(writes, 1);
+		} finally { service.dispose(); }
+	});
+});
+
 /** Реальный публичный SDK работает только с fixture; worker не наследует scope соседнего экземпляра сервиса. */
 test('Claude SDK worker reads and renames synthetic data without mutating process environment', async () => {
 	await withFixture(async fixture => {
@@ -217,8 +243,14 @@ test('Claude SDK worker reads and renames synthetic data without mutating proces
 			await writeFile(fixture.file, transcript(fixture.project));
 			const found = await service.findSession({ marker: MARKER, startedAt: BASE, projectPaths: [fixture.project] });
 			assert.deepEqual(found, fixture.binding);
-			await service.renameSession(fixture.binding, 'SDK fixture title');
-			assert.equal((await service.readSession(fixture.binding))?.customTitle, 'SDK fixture title');
+			// Префикс области может вывести заголовок за прежнюю границу 1000 символов.
+			for (const title of ['SDK fixture title', 'EXT | ' + 'я'.repeat(994), 'EXT | ' + 'я'.repeat(995)]) {
+				await service.renameSession(fixture.binding, title);
+				assert.equal((await service.readSession(fixture.binding))?.customTitle, title);
+			}
+			for (const invalid of ['  ', 'a\nb', 'a\0b']) {
+				await assert.rejects(service.renameSession(fixture.binding, invalid), code('invalid-state'));
+			}
 			assert.equal(process.env.CLAUDE_CONFIG_DIR, before);
 			assert.equal(process.env.CLAUDE_CODE_PROJECT_DIR_NAME, beforeName);
 		} finally { service.dispose(); }

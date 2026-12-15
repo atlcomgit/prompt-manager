@@ -7947,6 +7947,7 @@ test('savePrompt schedules bound chat session rename when the saved prompt title
 	assert.equal(scheduledRenames[0]?.options?.notifyOnSuccess, true);
 });
 
+/** Команда обновления сохраняет пробелы внутри заголовка и передаёт только одну строку. */
 test('tryRefreshChatSessionTitleInUi dispatches the built-in panel prompt command for local sessions', async () => {
 	resetVsCodeCommandMock();
 	vscodeAvailableCommands = ['workbench.action.chat.openSessionWithPrompt.local'];
@@ -7954,12 +7955,12 @@ test('tryRefreshChatSessionTitleInUi dispatches the built-in panel prompt comman
 	const { manager } = await createManager();
 	const refreshed = await (manager as any).tryRefreshChatSessionTitleInUi(
 		'session-fresh',
-		'77 | Renamed prompt',
+		'EXT | 77 | Renamed  prompt\ncontinued',
 	);
 
 	assert.equal(refreshed, true);
 	assert.deepEqual(vscodeCommandCalls.map(call => call.id), ['workbench.action.chat.openSessionWithPrompt.local']);
-	assert.equal((vscodeCommandCalls[0]?.args[0] as { prompt?: string })?.prompt, '/rename 77 | Renamed prompt');
+	assert.equal((vscodeCommandCalls[0]?.args[0] as { prompt?: string })?.prompt, '/rename EXT | 77 | Renamed  prompt continued');
 	assert.match(
 		String((vscodeCommandCalls[0]?.args[0] as { resource?: { toString?: () => string } })?.resource?.toString?.() || ''),
 		/^vscode-chat-session:\/\/local\//,
@@ -7967,6 +7968,7 @@ test('tryRefreshChatSessionTitleInUi dispatches the built-in panel prompt comman
 	resetVsCodeCommandMock();
 });
 
+/** Все повторные попытки показывают тот же полный заголовок, что и сохранённый чат. */
 test('scheduleChatSessionRename keeps retrying live refresh after the title patch is already persisted', async () => {
 	resetVsCodeCommandMock();
 	const renameCalls: string[] = [];
@@ -8007,8 +8009,8 @@ test('scheduleChatSessionRename keeps retrying live refresh after the title patc
 		},
 	);
 
-	assert.deepEqual(renameCalls, ['77 | Prompt title']);
-	assert.deepEqual(liveRefreshCalls, ['77 | Prompt title', '77 | Prompt title', '77 | Prompt title']);
+	assert.deepEqual(renameCalls, ['WORKSPACE | 77 | Prompt title']);
+	assert.deepEqual(liveRefreshCalls, Array(3).fill('WORKSPACE | 77 | Prompt title'));
 	resetVsCodeCommandMock();
 });
 
@@ -8193,6 +8195,7 @@ test('startChat opens Copilot Chat without submitting when Copilot auto-start is
 		&& 'isPartialQuery' in arg
 	)) as { query?: unknown; isPartialQuery?: unknown } | undefined;
 	assert.match(String(partialChatArg?.query || ''), /Implement the requested workflow changes/);
+	assert.match(String(partialChatArg?.query), /\nWORKSPACE \| Prompt title\n/);
 	assert.equal(partialChatArg?.isPartialQuery, true);
 	assert.equal(postedMessages.some(message => message?.type === 'chatStarted'), false);
 	assert.equal(postedMessages.some(message => message?.type === 'chatRequestStarted'), false);
@@ -8358,7 +8361,7 @@ const codexLaunchState = {
 		lastRequestStarted: 0, lastRequestEnded: 0, hasPendingEdits: false }),
 };
 
-/** Readonly-исключения Prompt Manager не должны удалять корни из контекста нового чата VS Code. */
+/** Codex получает полную шапку и сохраняет в контексте корни, доступные только для чтения. */
 test('prepareCopilotCodexChat retains readonly workspace roots as context', async () => {
 	resetVsCodeCommandMock();
 	let folders: string[] = [];
@@ -8366,12 +8369,13 @@ test('prepareCopilotCodexChat retains readonly workspace roots as context', asyn
 		workspaceService: { getWorkspaceFolderPaths: (includeExcluded: boolean) => new Map(
 			includeExcluded ? [['readonly-project', '/testing/readonly-project']] : [],
 		) },
-		prepareCopilotCodexSession: async (_title, paths) => {
+		prepareCopilotCodexSession: async (title, paths) => {
+			assert.equal(title, 'WORKSPACE | 007 | Новая задача');
 			folders = paths;
 			return { openLink: 'agent-host-session://ahp-session/testing-readonly-context' };
 		},
 	});
-	await (manager as any).prepareCopilotCodexChat(createPrompt());
+	await (manager as any).prepareCopilotCodexChat(createPrompt({ taskNumber: '007', title: 'Новая задача' }));
 	assert.deepEqual(folders, ['/testing/readonly-project']);
 	manager.disposeAll();
 	resetVsCodeCommandMock();
@@ -8563,6 +8567,7 @@ async function createClaudeManager(overrides: Record<string, unknown> = {}) {
 	const service: any = {
 		findSession: async () => undefined,
 		readSession: async () => undefined,
+		readSessionTitle: async () => undefined,
 		hasSession: async () => false,
 		renameSession: async () => undefined,
 		watch: () => createDisposable(),
@@ -8628,14 +8633,22 @@ test('OpenCode manager prepares common context without clearing a draft plan or 
 	} finally { fixture.manager.disposeAll(); }
 });
 
-/** OpenCode использует тот же формат названия, что Copilot, сохраняя строковый номер без преобразования. */
-test('OpenCode manager shares the Number | Title format with Copilot', async () => {
+/** Сессия и сообщение используют имя файла области, а терминал сохраняет короткую подпись. */
+test('OpenCode передаёт заголовок шапки в сообщение и название сессии', async () => {
 	for (const taskNumber of ['172', '00172', '']) {
 		const fixture = await createOpenCodeManager(false, { taskNumber, title: ' Проверка Kilo ' });
+		editorWorkspace = { ...defaultEditorWorkspace, name: 'ext (Workspace)',
+			workspaceFile: { scheme: 'vscode-remote', path: '/work/ext.code-workspace' } };
 		try {
 			await fixture.send({ type: 'startChat', id: 'prompt-a' });
-			assert.equal(fixture.requests[0].title, taskNumber ? `${taskNumber} | Проверка Kilo` : 'Проверка Kilo');
-		} finally { fixture.manager.disposeAll(); }
+			const shortTitle = taskNumber ? `${taskNumber} | Проверка Kilo` : 'Проверка Kilo';
+			assert.equal(fixture.requests[0].terminalTitle, shortTitle);
+			assert.equal(fixture.requests[0].title, `EXT | ${shortTitle}`);
+			assert.ok(fixture.requests[0].query.includes(`\nEXT | ${shortTitle}\n`));
+		} finally {
+			editorWorkspace = defaultEditorWorkspace;
+			fixture.manager.disposeAll();
+		}
 	}
 });
 
@@ -8767,12 +8780,14 @@ test('Claude start prefills the native sidebar and preserves plan and Copilot hi
 	assert.equal(open.args[0], undefined);
 	assert.match(String(open.args[1]), /^\[\[prompt-manager-claude:[\da-f-]+\]\]\n/);
 	assert.match(String(open.args[1]), /Test Claude\.|Create a detailed implementation plan/);
+	assert.match(String(open.args[1]), /\nWORKSPACE \| Claude task\n/);
 	assert.doesNotMatch(String(open.args[1]), /Preferred model:.*copilot-model|^\/plan/);
 	assert.deepEqual(open.args.slice(2), [undefined, undefined, undefined, { programmatic: 'honor-preferred-location' }]);
 	assert.deepEqual(vscodeConfigurationUpdates, [{ key: 'claudeCode.preferredLocation', value: 'sidebar', target: true }]);
 	assert.equal(vscodeCommandCalls.some(call => call.id === 'claude-vscode.primaryEditor.open'), false);
 	assert.deepEqual(fixture.getStoredPrompt()?.chatSessionIds, ['old-copilot']);
 	assert.ok(fixture.getStoredPrompt()?.claudeChat.pendingLaunch);
+	assert.equal(fixture.getStoredPrompt()?.claudeChat.pendingLaunch.workspaceName, 'workspace');
 	assert.equal(fixture.getStoredPrompt()?.claudeChat.copilotAccountedMs, 300);
 	assert.equal(clearedPlan, false);
 	assert.equal(childProcessSpawnCalls.length, 0);
@@ -8868,8 +8883,153 @@ test('Claude binding survives manual send and refresh accounts duration once whi
 	assert.equal(fixture.getStoredPrompt()?.claudeChat.sessions[0].accountedMs, 2000);
 	assert.deepEqual(fixture.getStoredPrompt()?.chatSessionIds, []);
 	assert.equal(renames, 1);
-	assert.equal(title, 'Claude task');
+	assert.equal(title, 'WORKSPACE | Claude task');
 	fixture.manager.disposeAll();
+});
+
+/** Старые чаты, уже названные по прежнему формату, не переименовываются при восстановлении наблюдения. */
+test('Claude сохраняет прежнее название при фоновой сверке уже привязанной сессии', async () => {
+	const fixture = await createClaudeManager({ taskNumber: '007', claudeChat: { sessions: [
+		{ sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0 },
+	] } });
+	try {
+		let renames = 0;
+		fixture.service.readSession = async () => ({ totalElapsedMs: 0, customTitle: '007 | Claude task' });
+		fixture.service.renameSession = async () => { renames++; };
+		await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
+		assert.equal(renames, 0);
+	} finally { fixture.manager.disposeAll(); }
+});
+
+/** Фоновая сверка сжатой истории сохраняет подпись. Явная правка не теряется среди файловых событий. */
+test('Claude сохраняет старое имя при компактации до изменения заголовка', async () => {
+	const fixture = await createClaudeManager({ taskNumber: '007', claudeChat: { sessions: [
+		{ sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0 },
+	] } });
+	const manager = fixture.manager as any;
+	const calls: string[] = [];
+	const gate = createDeferred<void>();
+	try {
+		fixture.service.readSession = async () => { throw Error('unsupported transcript'); };
+		fixture.service.readSessionTitle = async () => 'EXT | 007 | Claude task';
+		fixture.service.renameSession = async (_: unknown, title: string) => { calls.push(title); };
+		await manager.refreshClaudePrompt(fixture.initialPrompt);
+		assert.deepEqual(calls, []);
+		// Вторая сверка началась до правки. Затем пришли сохранение и ещё одно событие от наблюдателя.
+		fixture.service.readSession = async () => { await gate.promise; throw Error('unsupported transcript'); };
+		const reading = manager.refreshClaudePrompt(fixture.initialPrompt);
+		await flushTurns();
+		const next = { ...fixture.initialPrompt, title: 'Updated' };
+		await fixture.storageService.savePrompt(next);
+		const changed = manager.scheduleBoundChatSessionRenames(next, fixture.initialPrompt);
+		const background = manager.refreshClaudePrompt(next);
+		gate.resolve();
+		await Promise.all([reading, changed, background]);
+		await manager.refreshClaudePrompt(next);
+		assert.deepEqual(calls, ['007 | Updated']);
+	} finally { gate.resolve(); fixture.manager.disposeAll(); }
+});
+
+/** Сверка двух папок с одинаковым UUID не переносит правку заголовка на сессию соседней папки. */
+test('Claude объединяет повторные события только для своей папки', async () => {
+	const first = { sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0 };
+	const second = { ...first, sessionId: '22222222-2222-4222-8222-222222222222' };
+	const fixture = await createClaudeManager({ id: 'first', title: 'Alpha', claudeChat: { sessions: [first] } });
+	const manager = fixture.manager as any;
+	const other = { ...fixture.initialPrompt, id: 'second', title: 'Beta', claudeChat: { sessions: [second] } };
+	const entered = createDeferred<void>();
+	const gate = createDeferred<void>();
+	const calls: string[][] = [];
+	const reads: string[] = [];
+	try {
+		fixture.storageService.getPrompt = async id => id === other.id ? other : fixture.initialPrompt;
+		fixture.service.readSession = async ({ sessionId }: { sessionId: string }) => {
+			reads.push(sessionId);
+			if (sessionId === first.sessionId) { entered.resolve(); await gate.promise; }
+			return { totalElapsedMs: 0, completed: false, customTitle: sessionId === first.sessionId ? 'WORKSPACE | Alpha' : 'Old' };
+		};
+		fixture.service.renameSession = async ({ sessionId }: { sessionId: string }, title: string) => {
+			calls.push([sessionId, title]);
+		};
+		const reading = manager.refreshClaudePrompt(fixture.initialPrompt);
+		await entered.promise;
+		// Сохранение второй папки приходит между двумя событиями первой.
+		const saving = manager.scheduleBoundChatSessionRenames(other, { ...other, title: 'Old' });
+		const background = manager.refreshClaudePrompt(fixture.initialPrompt);
+		gate.resolve();
+		await Promise.all([reading, saving, background]);
+		// Ожидаем завершения только двух запрошенных повторов без пауз по таймеру.
+		for (let index = 0; index < 2; index++) {
+			await manager.claudeChatRefreshes.get(other.promptUuid);
+		}
+		assert.deepEqual(reads, [first.sessionId, second.sessionId, first.sessionId]);
+		assert.deepEqual(calls, [[second.sessionId, 'Beta']]);
+		assert.equal(manager.claudeChatRefreshAgain.size, 0);
+	} finally { gate.resolve(); fixture.manager.disposeAll(); }
+});
+
+/** Подтверждение в другом окне и перезапуск после ошибки используют исходную область, даже если она без имени. */
+test('Claude повторяет только переименование с исходной областью после ошибки SDK и перезапуска', async () => {
+	for (const name of ['ext', '']) {
+		const fixture = await createClaudeManager({ taskNumber: '007' });
+		const binding = { sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0 };
+		const short = '007 | Claude task';
+		const expected = name ? 'EXT | ' + short : short;
+		const attempts: string[] = [];
+		let current = name ? short : 'Automatic';
+		try {
+			editorWorkspace = { workspaceFolders: [{ name, uri: { fsPath: '/tmp/workspace' } }] };
+			await fixture.send({ type: 'startChat', id: 'prompt-a' });
+			await flushTurns();
+			assert.ok(vscodeCommandCalls.some(call => call.id === 'claude-vscode.editor.open'
+				&& String(call.args[1]).includes('\n' + expected + '\n')));
+			// Другой экземпляр расширения восстанавливает запуск уже после ручной отправки.
+			editorWorkspace = defaultEditorWorkspace;
+			fixture.service.findSession = async () => binding;
+			fixture.service.readSession = async () => ({ totalElapsedMs: 200, customTitle: current, completed: false });
+			fixture.service.renameSession = async (_: unknown, title: string) => { attempts.push(title); throw Error('SDK'); };
+			await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
+			const saved = fixture.getStoredPrompt();
+			assert.equal(saved?.claudeChat.pendingLaunch, undefined);
+			assert.equal(saved?.claudeChat.sessions[0].workspaceName, name);
+			assert.equal(saved?.timeSpentImplementing, 200);
+			assert.deepEqual(attempts, [expected]);
+			const reopened = await createClaudeManager(saved);
+			try {
+				reopened.service.readSession = fixture.service.readSession;
+				reopened.service.renameSession = async (_: unknown, title: string) => { attempts.push(title); current = title; };
+				await (reopened.manager as any).refreshClaudePrompt(reopened.initialPrompt);
+				await (reopened.manager as any).refreshClaudePrompt(reopened.initialPrompt);
+				assert.deepEqual(attempts, [expected, expected]);
+				assert.equal(reopened.getStoredPrompt()?.timeSpentImplementing, 200);
+				assert.equal(vscodeCommandCalls.some(call => call.id === 'claude-vscode.editor.open'), false);
+			} finally { reopened.manager.disposeAll(); }
+		} finally {
+			editorWorkspace = defaultEditorWorkspace;
+			fixture.manager.disposeAll();
+		}
+	}
+});
+
+/** Проверяет одновременно старую привязку, другую рабочую область и запись из внешнего JSON. */
+test('Claude сверяет каждую сессию с её областью и начисляет время при числовом номере задачи', async () => {
+	const sessions = [
+		{ sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0 },
+		{ sessionId: '22222222-2222-4222-8222-222222222222', projectPath: '/tmp/workspace', accountedMs: 0, workspaceName: 'ext' },
+		{ sessionId: '33333333-3333-4333-8333-333333333333', projectPath: '/tmp/workspace', accountedMs: 0, workspaceName: 'ui' },
+	];
+	const fixture = await createClaudeManager({ taskNumber: 123, status: 'in-progress', claudeChat: { sessions } });
+	try {
+		const calls: string[] = [];
+		fixture.service.readSession = async ({ sessionId }: { sessionId: string }) => ({
+			totalElapsedMs: 500, completed: false,
+			customTitle: sessionId === sessions[1].sessionId ? 'EXT | 123 | Claude task' : '123 | Claude task',
+		});
+		fixture.service.renameSession = async (_: unknown, title: string) => { calls.push(title); };
+		await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
+		assert.equal(fixture.getStoredPrompt()?.timeSpentImplementing, 1500);
+		assert.deepEqual(calls, ['UI | 123 | Claude task']);
+	} finally { fixture.manager.disposeAll(); }
 });
 
 /** Фоновая сверка времени обращается к своей папке и не заменяет открытую копию другим статусом. */
@@ -8995,11 +9155,12 @@ test('Claude renames confirmed sessions independently of unsupported timing', as
 		claudeChat: { sessions: [{ sessionId: '11111111-1111-4111-8111-111111111111',
 			projectPath: '/tmp/workspace', accountedMs: 100 }] } });
 	fixture.service.readSession = async () => { throw new Error('unsupported transcript'); };
-	let renames = 0;
-	fixture.service.renameSession = async () => { renames++; };
+	// История без сохранённого имени области остаётся с короткой подписью даже после компактации.
+	const renames: string[] = [];
+	fixture.service.renameSession = async (_: unknown, title: string) => { renames.push(title); };
 	await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
 	await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
-	assert.equal(renames, 1);
+	assert.deepEqual(renames, ['Claude task']);
 	assert.equal(fixture.getStoredPrompt()?.timeSpentImplementing, 500);
 	fixture.manager.disposeAll();
 });
@@ -9108,6 +9269,7 @@ test('startChat dispatches Kilo Code target through bridge without Copilot sessi
 	assert.equal(bridgePayload.promptId, 'prompt-a');
 	assert.equal(bridgePayload.mode, 'plan');
 	assert.match(bridgePayload.text, /Implement Kilo routing/);
+	assert.match(bridgePayload.text, /\nWORKSPACE \| Prompt title\n/);
 	assert.match(bridgePayload.text, /## Work mode/);
 	assert.match(bridgePayload.text, /Create a detailed implementation plan first/);
 	assert.deepEqual(bridgePayload.files, ['/tmp/workspace/src/index.ts']);
@@ -9394,6 +9556,7 @@ test('startChat dispatches Codex direct bridge with selected chat mode', async (
 	assert.equal(bridgePayload.promptId, 'prompt-a');
 	assert.equal(bridgePayload.mode, 'plan');
 	assert.match(bridgePayload.text, /Implement Codex routing/);
+	assert.match(bridgePayload.text, /\nWORKSPACE \| Prompt title\n/);
 	assert.match(bridgePayload.text, /## Work mode/);
 	assert.match(bridgePayload.text, /Create a detailed implementation plan first/);
 	assert.deepEqual(bridgePayload.files, ['/tmp/workspace/src/index.ts']);

@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 
 import { normalizeChatTarget, normalizeStoredPromptConfig } from '../src/utils/promptConfig.js';
 
+/** Чтение JSON переводит число в строку, сохраняя написание уже строкового номера. */
+test('normalizeStoredPromptConfig сохраняет номера задач без потери ведущих нулей', () => {
+	for (const [raw, expected] of [[123, '123'], [0, '0'], ['00123', '00123'], [null, ''], [{}, '']] as const) {
+		const input = JSON.parse(JSON.stringify({ taskNumber: raw }));
+		const { config } = normalizeStoredPromptConfig('old', input, () => 'uuid');
+		assert.equal(config.taskNumber, expected);
+	}
+});
+
 /** Проверяет общий нормализатор целей и прежний fallback для отсутствующих или поврежденных значений. */
 test('normalizeChatTarget accepts supported targets and rejects invalid values', () => {
 	for (const target of ['copilot', 'kilo', 'codex', 'claude', 'opencode-cli'] as const) {

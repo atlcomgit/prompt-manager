@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { isAbsolute } from 'node:path';
 import WebSocket from 'ws';
 import { discoverAgentHostEndpoint, parseAgentHostEndpoint, type AgentHostEndpoint } from '../utils/agentHostEndpoint.js';
+import { normalizeChatTitle } from '../utils/promptTitle.js';
 
 /** Небольшой контракт AHP для создания сессии; тестовая реализация не обращается к рабочим ресурсам. */
 export interface AgentHostRpc {
@@ -153,7 +154,7 @@ export class CopilotCodexSessionService {
 	) { }
 
 	/**
-	 * Публикует сессию штатным локальным /rename; это не отправка текста задачи модели.
+	 * Публикует сессию штатным локальным /rename до отправки текста задачи модели.
 	 * Проверки успешного запуска и отказов: tests/copilotCodexSessionService.test.ts.
 	 */
 	async prepare(title: string, folders: string[]): Promise<PreparedCopilotCodexSession> {
@@ -186,7 +187,8 @@ export class CopilotCodexSessionService {
 			}
 			await rpc.call('subscribe', { channel: chat });
 			const turnId = randomUUID();
-			const safeTitle = title.replace(/[\r\n\u0000-\u001f]/g, ' ').trim().slice(0, 200) || 'Prompt Manager';
+			// Заголовок в команде должен совпадать с полной строкой из первого сообщения.
+			const safeTitle = normalizeChatTitle(title) || 'Prompt Manager';
 			publicationAttempted = true;
 			const acknowledgement = record(await rpc.call('dispatchAction', {
 				channel: chat, clientSeq: 1, action: {

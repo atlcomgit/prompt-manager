@@ -91,6 +91,7 @@ import {
 import { TimeTrackingService } from '../../services/timeTrackingService.js';
 import { getChangedLineIndexes } from '../../utils/planLineDiff.js';
 import { selectCompactPlanLines } from '../../utils/planChecklist.js';
+import { formatPromptHeaderTitle } from '../../utils/promptTitle.js';
 import { diffPromptConfigSyncFields, diffPromptFormSyncFields, PROMPT_CONFIG_SYNC_FIELDS, type PromptFormSyncField } from '../../utils/promptExternalSync.js';
 import {
   adoptCreatedPromptId, applyPromptFieldChanges, mergeEnrichedPrompt, shouldApplyPromptAiEnrichmentState, shouldApplyPromptSaveResult,
@@ -1350,16 +1351,10 @@ export const EditorApp: React.FC = () => {
     prompt.updatedAt,
     promptDashboardRefreshVersion,
   ]);
-  const workspaceName = (window as EditorBootWindow).__PROMPT_WORKSPACE_NAME__;
-  const promptHeaderTitle = useMemo(() => {
-    const taskNumber = (prompt.taskNumber || '').trim();
-    const title = (prompt.title || '').trim();
-    const fallbackTitle = title || (prompt.id || '').trim() || t('editor.newPrompt');
-    const promptLabel = taskNumber && title
-      ? `${taskNumber} | ${title}`
-      : taskNumber || fallbackTitle;
-    return [workspaceName?.trim().toUpperCase(), promptLabel].filter(Boolean).join(' | ');
-  }, [workspaceName, prompt.id, prompt.taskNumber, prompt.title, t]);
+  // Шапка и стартовое сообщение используют одну полную строку независимо от ширины редактора.
+  const promptHeaderTitle = formatPromptHeaderTitle(
+    prompt, (window as EditorBootWindow).__PROMPT_WORKSPACE_NAME__, t('editor.newPrompt'),
+  );
   const editorProgressMode = resolveEditorProgressMode({
     isSaving,
     isStartingChat,

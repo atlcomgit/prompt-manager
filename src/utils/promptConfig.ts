@@ -1,6 +1,7 @@
 import type { PromptChatTarget, PromptConfig } from '../types/prompt.js';
 import { createDefaultPrompt } from '../types/prompt.js';
 import { normalizeClaudeChatState } from './claudeChat.js';
+import { normalizePromptTaskNumber } from './promptTitle.js';
 
 /** Возвращает поддерживаемый чат либо Copilot; варианты и fallback проверяет tests/promptConfig.test.ts. */
 export function normalizeChatTarget(value: unknown): PromptChatTarget {
@@ -32,7 +33,7 @@ function normalizeTrackedBranchesByProject(value: unknown): Record<string, strin
 	return result;
 }
 
-/** Нормализует сохраненную конфигурацию промпта и восстанавливает обязательные значения. */
+/** Нормализует сохранённую конфигурацию и восстанавливает обязательные поля. См. promptConfig.test.ts. */
 export function normalizeStoredPromptConfig(
 	id: string,
 	parsed: Partial<PromptConfig>,
@@ -48,6 +49,7 @@ export function normalizeStoredPromptConfig(
 		...parsed,
 		id,
 		promptUuid,
+		taskNumber: normalizePromptTaskNumber(parsed.taskNumber),
 		chatTarget: normalizeChatTarget(parsed.chatTarget),
 		autoStartChat: parsed.autoStartChat !== false,
 		autoStartChatWithXdotool: parsed.autoStartChatWithXdotool === true,

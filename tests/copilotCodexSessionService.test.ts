@@ -69,18 +69,21 @@ test('Codex preparation refuses invalid workspace paths before connecting', asyn
 	assert.equal(connected, false);
 });
 
-/** Первый серверный config содержит full-access, а единственный служебный turn — локальное именование. */
+/** Проверяет full-access и единственный /rename с полным заголовком длиннее 200 символов. */
 test('Codex preparation confirms Full Access and publishes an exact native open link', async () => {
 	const fake = createRpc();
 	const service = new CopilotCodexSessionService(undefined, async () => fake.rpc);
-	const result = await service.prepare('Test\nTitle', ['/testing/project', '/testing/project']);
+	// Перенос заменяется пробелом, двойной пробел и окончание заголовка сохраняются.
+	const suffix = 'я'.repeat(220) + ' 🧪';
+	const result = await service.prepare(`EXT | 007 | Test\nTitle  ${suffix}`, ['/testing/project', '/testing/project']);
 	const create = fake.calls.find(call => call.method === 'createSession')!;
 	assert.deepEqual(create.params.config, { isolation: 'folder', 'codex.permissionsPreset': 'full-access' });
 	assert.deepEqual(create.params.workingDirectories, ['file:///testing/project']);
 	assert.equal(result.openLink, String(create.params.channel).replace('ahp-session:/', 'agent-host-session://ahp-session/'));
 	const actions = fake.calls.filter(call => call.method === 'dispatchAction');
 	assert.equal(actions.length, 1);
-	assert.equal(((actions[0].params.action as { message: { text: string } }).message.text), '/rename Test Title');
+	const action = actions[0].params.action as { message: { text: string } };
+	assert.equal(action.message.text, `/rename EXT | 007 | Test Title  ${suffix}`);
 	assert.equal(fake.calls.some(call => call.method === 'disposeSession'), false);
 	assert.equal(fake.isDisposed(), true);
 });

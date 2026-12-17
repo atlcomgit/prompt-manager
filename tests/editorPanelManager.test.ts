@@ -8565,6 +8565,7 @@ async function createClaudeManager(overrides: Record<string, unknown> = {}) {
 	const harness = await createManager({ initialPrompt, stateService: { getChatSessionsTotalElapsed: async () => 300 },
 		workspaceService: { getWorkspaceFolderPaths: () => new Map([['workspace', '/tmp/workspace']]) } });
 	const service: any = {
+		prepareTitle: async () => undefined,
 		findSession: async () => undefined,
 		readSession: async () => undefined,
 		readSessionTitle: async () => undefined,
@@ -8928,6 +8929,25 @@ test('Claude сохраняет старое имя при компактаци�
 		await manager.refreshClaudePrompt(next);
 		assert.deepEqual(calls, ['007 | Updated']);
 	} finally { gate.resolve(); fixture.manager.disposeAll(); }
+});
+
+/** После ответа хука открытый клиент может вернуть прежнюю короткую подпись. Бесконечные записи запрещены. */
+test('Claude исправляет возврат короткого имени один раз и не затирает ручное переименование', async () => {
+	const fixture = await createClaudeManager({ taskNumber: '007', claudeChat: { sessions: [
+		{ sessionId: '11111111-1111-4111-8111-111111111111', projectPath: '/tmp/workspace', accountedMs: 0, workspaceName: 'ext' },
+	] } });
+	try {
+		const full = 'EXT | 007 | Claude task';
+		const short = '007 | Claude task';
+		const calls: string[] = [];
+		fixture.service.renameSession = async (_: unknown, title: string) => { calls.push(title); };
+		for (const customTitle of [full, short, full, short, 'Ручное название']) {
+			fixture.service.readSession = async () => ({ totalElapsedMs: 100, completed: false, customTitle });
+			await (fixture.manager as any).refreshClaudePrompt(fixture.initialPrompt);
+		}
+		assert.deepEqual(calls, [full]);
+		assert.equal(fixture.getStoredPrompt()?.timeSpentImplementing, 100);
+	} finally { fixture.manager.disposeAll(); }
 });
 
 /** Сверка двух папок с одинаковым UUID не переносит правку заголовка на сессию соседней папки. */
@@ -9493,6 +9513,7 @@ test('Kilo Code xdotool fallback reports startup errors', async () => {
 	}
 });
 
+/** Метка, область и заголовок относятся к одному и тому же запускаемому диалогу. */
 test('startChat dispatches Codex direct bridge with selected chat mode', async () => {
 	resetVsCodeCommandMock();
 	vscodeAvailableCommands = ['chatgpt.startThread'];
@@ -9518,6 +9539,8 @@ test('startChat dispatches Codex direct bridge with selected chat mode', async (
 
 	(manager as any).syncTrackedPromptFilesForPanel = async () => undefined;
 	(manager as any).clearPromptPlanFileIfExists = async () => undefined;
+	const launches: Array<{ marker: string; title: string; roots: string[] }> = [];
+	(manager as any).codexChatTitles = { track: (launch: typeof launches[number]) => launches.push(launch), dispose() {} };
 
 	const postedMessages: any[] = [];
 	const panel = {
@@ -9556,6 +9579,11 @@ test('startChat dispatches Codex direct bridge with selected chat mode', async (
 	assert.equal(bridgePayload.promptId, 'prompt-a');
 	assert.equal(bridgePayload.mode, 'plan');
 	assert.match(bridgePayload.text, /Implement Codex routing/);
+	assert.equal(launches.length, 1);
+	assert.match(launches[0].marker, /^PMCODEX[0-9a-f]{32}$/);
+	assert.ok(bridgePayload.text.includes('\n' + launches[0].marker + '\n'));
+	assert.equal(launches[0].title, 'WORKSPACE | Prompt title');
+	assert.deepEqual(launches[0].roots, ['/tmp/workspace']);
 	assert.match(bridgePayload.text, /\nWORKSPACE \| Prompt title\n/);
 	assert.match(bridgePayload.text, /## Work mode/);
 	assert.match(bridgePayload.text, /Create a detailed implementation plan first/);
@@ -12231,14 +12259,14 @@ test('startChat keeps prompt in-progress when completion is only observed but no
 	});
 });
 
+/** Поздние признаки завершения и учтённое время должны относиться к запросу текущего запуска. */
 test('startChat catches up completed status after delayed terminal session markers arrive', async () => {
 	await withImmediateTimers(async () => {
 		resetVsCodeCommandMock();
 
+		// Отсчитываем время от запуска чата, чтобы загрузка модулей не сделала тестовый запрос устаревшим.
 		let trackedCompletionLookupCount = 0;
-		const requestStartedAt = Date.now() + 10;
-		const initialRequestEndedAt = requestStartedAt + 100;
-		const completedRequestEndedAt = requestStartedAt + 500;
+		let requestStartedAt = 0;
 		const { manager, getStoredPrompt } = await createManager({
 			initialPrompt: {
 				id: 'prompt-a',
@@ -12253,13 +12281,17 @@ test('startChat catches up completed status after delayed terminal session marke
 				saveSidebarState: async () => undefined,
 				getGlobalAgentContext: () => '',
 				getActiveChatSessionId: async () => '',
-				waitForChatSessionStarted: async () => ({ ok: true, sessionId: 'session-new', reason: '' }),
+				// Все последующие снимки описывают одну и ту же сессию с момента её обнаружения.
+				waitForChatSessionStarted: async (referenceTimestampMs: number) => {
+					requestStartedAt = referenceTimestampMs;
+					return { ok: true, sessionId: 'session-new', lastRequestStarted: requestStartedAt };
+				},
 				waitForChatRequestCompletion: async () => ({
 					ok: false,
 					reason: 'timeout',
 					sessionId: 'session-new',
 					lastRequestStarted: requestStartedAt,
-					lastRequestEnded: initialRequestEndedAt,
+					lastRequestEnded: requestStartedAt + 100,
 					lastResponseState: 2,
 					requestModelState: 0,
 					hasRequestResult: false,
@@ -12273,7 +12305,7 @@ test('startChat catches up completed status after delayed terminal session marke
 							ok: true,
 							sessionId: 'session-new',
 							lastRequestStarted: requestStartedAt,
-							lastRequestEnded: completedRequestEndedAt,
+							lastRequestEnded: requestStartedAt + 500,
 							lastResponseState: 2,
 							requestModelState: 1,
 							hasRequestResult: true,
@@ -12285,7 +12317,7 @@ test('startChat catches up completed status after delayed terminal session marke
 						reason: 'not-completed',
 						sessionId: 'session-new',
 						lastRequestStarted: requestStartedAt,
-						lastRequestEnded: initialRequestEndedAt,
+						lastRequestEnded: requestStartedAt + 100,
 						lastResponseState: 2,
 						requestModelState: 0,
 						hasRequestResult: false,
@@ -12318,11 +12350,15 @@ test('startChat catches up completed status after delayed terminal session marke
 			() => undefined,
 		);
 
+		// Статус обновляется раньше, чем очередная сверка получает итоговое время сессии.
 		const waitDeadline = Date.now() + 200;
-		while (Date.now() < waitDeadline && getStoredPrompt()?.status !== 'completed') {
+		while (Date.now() < waitDeadline) {
+			const saved = getStoredPrompt();
+			if (saved?.status === 'completed' && saved.timeSpentImplementing === 600) break;
 			await flushTurns(1);
 		}
 
+		assert.ok(requestStartedAt > 0);
 		assert.deepEqual(getStoredPrompt()?.chatSessionIds, ['session-new']);
 		assert.equal(getStoredPrompt()?.timeSpentImplementing, 600);
 		assert.equal(getStoredPrompt()?.status, 'completed');

@@ -1143,6 +1143,7 @@ const en: Record<string, string> = {
 	// --- Chat message builder ---
 	'chatMessage.task': 'Task',
 	'chatMessage.chatTitle': 'Chat title',
+	'chatMessage.nativeTitleNote': 'Use only a built-in chat naming tool if available. Prompt Manager also handles naming. Do not run shell commands, edit conversation files or change settings to rename the chat. Continue with the task.',
 	'chatMessage.chatTitleInstruction': 'At the start of the task, set the title of this chat to the exact text below. Preserve the wording, capitalization, spaces and separators. Do not shorten or rephrase it.',
 	'chatMessage.workMode': 'Work mode',
 	'chatMessage.workModeAgent': '**Agent** — Proceed with implementation immediately, without preliminary planning.',
@@ -2303,6 +2304,7 @@ const ru: Record<string, string> = {
 	// --- Chat message builder ---
 	'chatMessage.task': 'Задача',
 	'chatMessage.chatTitle': 'Название чата',
+	'chatMessage.nativeTitleNote': 'Используй только встроенный инструмент именования чата, если он доступен. Prompt Manager также задаёт название. Не запускай команды, не редактируй историю чатов и не меняй настройки ради переименования. Продолжай работу над задачей.',
 	'chatMessage.chatTitleInstruction': 'При запуске задачи обязательно задай этому чату название, указанное ниже. Сохрани регистр, пробелы и разделители. Не сокращай и не перефразируй название.',
 	'chatMessage.workMode': 'Режим работы',
 	'chatMessage.workModeAgent': '**Agent** — Приступай к реализации задачи сразу, без предварительного планирования.',

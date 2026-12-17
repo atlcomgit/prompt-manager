@@ -17,6 +17,8 @@ import { copyFile, mkdir, mkdtemp, readdir, realpath, writeFile } from 'node:fs/
 import { isDeepStrictEqual } from 'node:util';
 import { spawn } from 'child_process';
 import { CopilotCodexSessionService } from '../services/copilotCodexSessionService.js';
+import { CodexChatTitleService, createCodexChatMarker } from '../services/codexChatTitleService.js';
+import { findCodexExecutable, resolveCodexHome } from '../services/codexAccountService.js';
 import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -328,6 +330,8 @@ const PROMPT_DASHBOARD_REACTIVE_REFRESH_MIN_INTERVAL_MS = 5000;
 interface ExternalChatDispatchResult {
 	dispatched: boolean;
 	message?: string;
+	/** Путь передаётся для проверки метки только после принятия команды прикрепления в Web. */
+	requestFile?: string;
 }
 
 /** Результат отдельного шага автоматизации внешнего поля ввода. */
@@ -429,6 +433,8 @@ export class EditorPanelManager {
 	private readonly openCodeCliLaunchGenerations = new Map<string, symbol>();
 	/** Лениво читает только историю выбранных Claude-сессий; tests/editorPanelManager.test.ts. */
 	private claudeChatService?: ClaudeChatSessionService;
+	/** Наблюдение за именами запускается только для отдельного расширения Codex. */
+	private codexChatTitles?: CodexChatTitleService;
 	/** Подписки живут независимо от вкладки редактора и освобождаются вместе с manager. */
 	private readonly claudeChatTracking = new Map<string, vscode.Disposable>();
 	/** Объединяет файловые события и исключает двойной запуск одного промпта. */
@@ -436,8 +442,8 @@ export class EditorPanelManager {
 	private readonly claudeChatLaunches = new Set<string>();
 	/** Сверки идут по очереди для UUID, но каждая папка сохраняет собственный признак изменения названия. */
 	private readonly claudeChatRefreshAgain = new Map<string, Map<string, boolean>>();
-	/** Не требует повторного разбора времени только ради уже применённого заголовка. */
-	private readonly claudeChatRenamedTitles = new Map<string, string>();
+	/** Запоминает подтверждённое имя и одну коррекцию возврата короткой подписи активным клиентом. */
+	private readonly claudeChatRenamedTitles = new Map<string, { title: string; restored: boolean }>();
 	private _onDidSave = new vscode.EventEmitter<string>();
 	private readonly draftClosed = new vscode.EventEmitter<string>();
 	readonly onDidCloseDraft = this.draftClosed.event;
@@ -2614,7 +2620,8 @@ export class EditorPanelManager {
 		this.claudeChatLaunches.add(key);
 		try {
 			await this.ensureClaudeChatAvailable();
-			this.getClaudeChatService();
+			const service = this.getClaudeChatService();
+			const launchTitle = formatPromptHeaderTitle(prompt, workspaceName);
 			const pendingLaunch = {
 				marker: createClaudeChatLaunchMarker(randomUUID()),
 				workspaceName,
@@ -2637,6 +2644,8 @@ export class EditorPanelManager {
 				Object.assign(prompt, await this.storageService.savePrompt(latest));
 				this.syncClaudePromptToPanels(prompt);
 			});
+			// Хук получает имя до первой отправки. Отказ не должен отменять открытие или резервный путь SDK.
+			await service.prepareTitle(pendingLaunch, launchTitle).catch(error => this.reportClaudeTrackingError(error));
 			await this.trackClaudePrompt(prompt);
 			// JSON-строки передают пути с пробелами без предположения о поддержке Copilot #file:.
 			const context = fileUris.length > 0
@@ -2783,9 +2792,17 @@ export class EditorPanelManager {
 					const title = session.workspaceName === undefined
 						? this.buildShortPromptTitle(initial)
 						: formatPromptHeaderTitle(initial, session.workspaceName);
-					if (title && currentTitle !== title && this.claudeChatRenamedTitles.get(session.sessionId) !== title) {
+					const previous = this.claudeChatRenamedTitles.get(session.sessionId);
+					if (currentTitle === title) {
+						if (previous?.title !== title) this.claudeChatRenamedTitles.set(session.sessionId, { title, restored: false });
+						continue;
+					}
+					// После удачного именования не затираем ручное название и не создаём цикл записей из наблюдателя.
+					const restore = previous?.title === title && !previous.restored && !!session.workspaceName
+						&& currentTitle === this.buildShortPromptTitle(initial);
+					if (title && (previous?.title !== title || restore)) {
 						await service.renameSession(session, title);
-						this.claudeChatRenamedTitles.set(session.sessionId, title);
+						this.claudeChatRenamedTitles.set(session.sessionId, { title, restored: restore });
 					}
 				} catch (error) { this.reportClaudeTrackingError(error); }
 			}
@@ -3871,6 +3888,16 @@ export class EditorPanelManager {
 		return { dispatched: true };
 	}
 
+	/** Запускает переименование только через установленный CLI на том же хосте. См. editorPanelManager.test.ts. */
+	private getCodexChatTitles(): CodexChatTitleService | undefined {
+		if (this.codexChatTitles) return this.codexChatTitles;
+		if (vscode.workspace.isTrusted !== true) return undefined;
+		const executable = findCodexExecutable();
+		if (!path.isAbsolute(executable)) return undefined;
+		return this.codexChatTitles = new CodexChatTitleService(resolveCodexHome(), executable,
+			message => this.hooksOutput.appendLine(`[codex-title] ${message}`));
+	}
+
 	/** Передает запрос в Codex через публичный bridge либо подготавливает composer для отправки. */
 	private async dispatchCodexChatTarget(
 		prompt: Prompt,
@@ -3955,6 +3982,7 @@ export class EditorPanelManager {
 				// Команда Codex не подтверждает показ файла и не отправляет сообщение: план сохраняется.
 				return {
 					dispatched: false,
+					requestFile: requestFileUri?.fsPath,
 					message: `OpenAI Codex открыт. К новому чату прикреплён файл ${CODEX_REQUEST_FILE_NAME} с полным текстом задачи. `
 						+ 'Проверьте, что файл показан над полем сообщения, и нажмите «Отправить».'
 						+ (await clipboardWrite ? ' Текст задачи также скопирован в буфер обмена.' : ''),
@@ -12233,6 +12261,15 @@ export class EditorPanelManager {
 						effectiveProjectNames,
 						excludedProjectNames,
 					};
+					// Маркер связывает один запуск с первым запросом, в том числе после ручной отправки черновика.
+					const codexTitles = prompt.chatTarget === 'codex' ? this.getCodexChatTitles() : undefined;
+					const codexLaunch = codexTitles ? {
+						marker: createCodexChatMarker(),
+						title: formatPromptHeaderTitle(prompt, messageContext.workspaceName),
+						roots: (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath),
+						startedAt: Date.now(),
+					} : undefined;
+					messageContext.codexLaunchMarker = codexLaunch?.marker;
 					parts.push(buildChatMessage(prompt, messageContext, vscode.env.language));
 
 					// Change status to in-progress and save
@@ -12275,6 +12312,8 @@ export class EditorPanelManager {
 							const dispatchResult = await this.dispatchExternalChatTarget(
 								chatTarget, prompt, query, fileUris, commands, messageContext.workspaceName,
 							);
+							// Даже выданный в буфер текст можно отправить позднее. Отправку подтверждает сам Codex.
+							if (codexLaunch) codexTitles?.track({ ...codexLaunch, requestFile: dispatchResult.requestFile });
 							if (chatTarget === 'claude') {
 								const latest = await this.storageService.getPrompt(prompt.id) || prompt;
 								if (currentPrompt.id === latest.id && currentPrompt.promptUuid === latest.promptUuid) {
@@ -15016,6 +15055,7 @@ export class EditorPanelManager {
 		this.claudeChatRefreshAgain.clear();
 		this.claudeChatRenamedTitles.clear();
 		this.claudeChatService?.dispose();
+		this.codexChatTitles?.dispose();
 		this.openCodeCliService?.dispose();
 		this.openCodeCliLaunchGenerations.clear();
 		this.claudeChatService = undefined;

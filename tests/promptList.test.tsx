@@ -57,10 +57,11 @@ function makeCustomGroup(overrides: Partial<PromptCustomGroup> = {}): PromptCust
 	};
 }
 
-function renderPromptListMarkup(color: string): string {
+/** Оба режима списка используют один и тот же заголовок пользовательской группы. */
+function renderPromptListMarkup(color: string, mode: 'custom' | 'statusAndGroups'): string {
 	const customGroups = [makeCustomGroup({ color })];
 	return withLocale('en', () => renderToStaticMarkup(React.createElement(PromptList, {
-		groups: groupSidebarPrompts([makePrompt()], 'custom', customGroups, 'No group'),
+		groups: groupSidebarPrompts([makePrompt()], mode, customGroups, 'No group'),
 		viewMode: 'detailed',
 		collapsedGroups: {},
 		selectedId: null,
@@ -75,20 +76,24 @@ function renderPromptListMarkup(color: string): string {
 	})));
 }
 
-test('PromptList renders dark custom-group headers with white readable text', () => {
-	const markup = renderPromptListMarkup('#1f3a5f');
-
-	assert.match(
-		markup,
-		/<button(?=[^>]*background:#1f3a5f)(?=[^>]*color:#ffffff)/,
-	);
+// Проверяем, что выбранный цвет используется только для названия, включая светлые оттенки.
+test('PromptList окрашивает только название пользовательской группы в обоих режимах', () => {
+	for (const mode of ['custom', 'statusAndGroups'] as const) {
+		for (const color of ['#1f3a5f', '#bfe6ff', 'var(--vscode-charts-blue)']) {
+			const markup = renderPromptListMarkup(color, mode);
+			const nameStyle = markup.match(/<span style="([^"]*)">Blue Group<\/span>/)?.[1];
+			assert.match(markup, /<button[^>]*background:var\(--vscode-sideBarSectionHeader-background\)/);
+			assert.ok(nameStyle?.split(';').includes(`color:${color}`));
+			assert.equal(markup.split(color).length - 1, 1);
+			assert.match(markup, /<span[^>]*color:var\(--vscode-badge-foreground\)[^>]*>1<\/span>/);
+		}
+	}
 });
 
-test('PromptList renders light custom-group headers with black readable text', () => {
-	const markup = renderPromptListMarkup('#bfe6ff');
-
-	assert.match(
-		markup,
-		/<button(?=[^>]*background:#bfe6ff)(?=[^>]*color:#000000)/,
-	);
+// Пустой цвет в сохранённых настройках означает стандартное оформление.
+test('PromptList сохраняет цвет темы для названия группы без заданного цвета', () => {
+	const markup = renderPromptListMarkup('', 'custom');
+	assert.match(markup, /<button[^>]*color:var\(--vscode-sideBarSectionHeader-foreground/);
+	assert.ok(markup.includes('>Blue Group</span>'));
+	assert.doesNotMatch(markup, /<span[^>]*color:[^>]*>Blue Group<\/span>/);
 });

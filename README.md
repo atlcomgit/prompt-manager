@@ -56,8 +56,11 @@ Support: Github Copilot Chat, Codex, Kilo Code, OpenCode CLI, and Claude Code (p
 - **Prompt Sidebar** for library, filters, groups, and fast capture.
   По умолчанию список краткий, сгруппирован по статусу; сортировка «Номер задачи + Дата создания» — по возрастанию.
   Сохранённые настройки вида сохраняются при обновлении расширения.
-  В меню **▤ Настройки вида списка → Группировка → Статусы+Группы** сначала идут статусы, затем пользовательские группы.
-  Например, промпт со статусом «Черновик» и группой «Работа» виден в обоих разделах. Каждый раздел сворачивается отдельно.
+  В режиме **▤ Настройки вида списка → Группировка → Статусы+Группы** сначала идут промпты без групп по статусам,
+  затем пользовательские группы. Например, черновик с группами «Работа» и «Срочно» виден в обеих группах.
+  В раздел «Черновик» он попадёт, когда вы снимете последнюю группу. Каждый раздел сворачивается отдельно.
+  В режимах «По своей группе» и «Статусы+Группы» выбранным цветом выделяется только название группы.
+  Фон заголовка, стрелка и счётчик сохраняют цвета темы VS Code.
   В сортировке доступен «Номер задачи»: 2, 10, 170 и ABC-2, ABC-12 сравниваются естественно;
   пустые номера остаются в конце при любом направлении. Комбинированный режим при одинаковых или пустых номерах
   сравнивает дату создания, затем название и идентификатор. Сохранённый ранее выбор сортировки не сбрасывается.
@@ -243,6 +246,9 @@ Support: Github Copilot Chat, Codex, Kilo Code, OpenCode CLI, and Claude Code (p
   расширение сообщает о ручной вставке вместо ложного успеха. Само поле сообщения в браузере не заполняется,
   установленный Codex не модифицируется. Ограничения Web-пути и ссылки на документацию описаны
   в [правилах подготовки Codex](docs/rules/Чаты/Подготовка_Codex_без_номера.md).
+  В доверенном окне после отправки Prompt Manager находит новый диалог по одноразовой метке `PMCODEX…`
+  и через локальный Codex App Server задаёт полный заголовок из шапки. Сохраните метку при правке черновика.
+  В Web оставьте `task.md` первым вложением. Обновление списка чатов зависит от клиента Codex.
   Kilo после Add to Context не ожидает дополнительной записи в буфер обмена браузера.
   В Copilot шаг открытия заканчивается после принятия команды; поиск сессии показывается шагом привязки.
 - **OpenCode CLI.** Select `Opencode CLI` in the Agent section to open a new interactive terminal and chat.
@@ -279,6 +285,11 @@ Support: Github Copilot Chat, Codex, Kilo Code, OpenCode CLI, and Claude Code (p
   уже открытые вкладки не закрываются автоматически и могут переиспользоваться самим Claude.
   Новый чат запоминает имя рабочей области при запуске. Если открыть папку в другой области,
   исходный префикс сохранится. При сбое переименование повторится при следующей сверке без повторной отправки задачи.
+  Для применения названия прямо в открытом Claude Code подключите обработчик для нужного профиля командой
+  `node scripts/claude-chat-title.cjs --install` из корня проекта. Для отключения используйте `--remove`.
+  Команда сохраняет резервную копию `settings.json.bak-prompt-manager-chat-title` в каталоге профиля.
+  Обработчик срабатывает только для новой задачи Prompt Manager из той же папки. Обычные запросы пропускаются.
+  После изменения настроек откройте новый чат Claude Code. Без обработчика остаётся запись через SDK.
   Сквозная проверка ещё не проведена.
 - **Prompt Editor** for context, files, chat launch, Git-aware execution, plan, and report. Prompt-dashboard cards can be collapsed and reordered from their headers, hidden cards pause their own refresh and AI review work until reopened, the `⋯` menu next to the refresh button lists every widget and hides unchecked ones for all workspaces (hidden widgets load no data until shown again), restored prompt tabs are rebound to the singleton editor after VS Code reload so a stale duplicate webview does not keep a broken save loop, and the prompt-page `AI model` picker mirrors the promoted Copilot Chat picker list instead of flattening the whole catalog, restores visible Custom Endpoint entries from VS Code's cached model catalog when needed, and respects provider-scoped models or whole groups hidden in the VS Code picker, including a model that was already saved on the prompt. When Kilo Code or OpenAI Codex is selected as the target chat, the AI model picker is hidden, Chat Mode stays available, and a per-prompt Xdotool autostart flag is shown. Карточки prompt-dashboard можно сворачивать и переставлять из шапки; скрытые карточки не обновляются и не запускают AI review, пока их снова не раскроют, меню `⋯` рядом с кнопкой обновления показывает все виджеты и скрывает виджеты со снятой отметкой во всех рабочих областях (скрытый виджет не загружает данные, пока его снова не покажут), восстановленная после перезапуска вкладка редактора снова привязывается к singleton-странице и не создаёт вторую нерабочую webview, а поле `Модель ИИ` повторяет promoted-список Copilot Chat picker вместо полного каталога, восстанавливает видимые Custom Endpoint модели из cached catalog при необходимости и не подтягивает provider-scoped модели из скрытых в самом VS Code групп, даже если такая модель уже была сохранена в промпте. Если целевым чатом выбран Kilo Code или OpenAI Codex, поле модели ИИ скрывается, `Режим чата` остаётся доступным, а флаг автостарта через Xdotool показывается для конкретного промпта.
   В шапке страницы видно, к какой рабочей области относится открытый промпт. Например,

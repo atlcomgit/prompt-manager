@@ -56,15 +56,17 @@ test('Числовые заголовки прежних режимов и по�
 	}
 });
 
-test('Статусы и назначенные группы идут подряд, в каноническом порядке, с отдельными ключами', () => {
+// Статус и группа с одним именем сворачиваются независимо и содержат разные промпты.
+test('В режиме «Статусы+Группы» по статусам видны только промпты без групп', () => {
 	const reviewed = { ...createDefaultPrompt('a'), status: 'review' as const, customGroupIds: ['draft', 'other'] };
 	const unassigned = { ...createDefaultPrompt('b'), customGroupIds: undefined };
 	const draft = { ...createDefaultPrompt('c'), customGroupIds: ['draft'] };
-	const prompts = [reviewed, unassigned, draft];
+	const completed = { ...createDefaultPrompt('d'), status: 'completed' as const, customGroupIds: [] };
+	const prompts = [reviewed, completed, unassigned, draft];
 	const catalog = [customGroup('other', 0), customGroup('empty', 1), customGroup('draft', 2)];
 	const groups = groupSidebarPrompts(prompts, 'statusAndGroups', catalog, 'Без группировки');
 	assert.deepEqual(groups.map(g => [g.kind, g.name, g.prompts.map(p => p.id)]), [
-		['status', 'draft', ['b', 'c']], ['status', 'review', ['a']],
+		['status', 'draft', ['b']], ['status', 'completed', ['d']],
 		['custom', 'other', ['a']], ['custom', 'draft', ['a', 'c']],
 	]);
 	const keys = groups.map(g => g.collapseKey);
@@ -76,6 +78,16 @@ test('Статусы и назначенные группы идут подря�
 	assert.deepEqual(state.collapsedGroups, { [keys[0]]: true });
 	assert.equal(normalizeSidebarState().groupBy, 'status');
 	assert.deepEqual(groupSidebarPrompts([], 'statusAndGroups', catalog, ''), []);
+});
+
+// Если все промпты распределены по группам, разделы статусов нужны только в отдельном режиме.
+test('Промпт с группой остаётся в режиме «По статусу» и не создаёт лишний раздел в «Статусы+Группы»', () => {
+	const prompt = { ...createDefaultPrompt('assigned'), customGroupIds: ['work'] };
+	const catalog = [customGroup('work', 0)];
+	for (const [mode, kind, name] of [['statusAndGroups', 'custom', 'work'], ['status', 'status', 'draft']] as const) {
+		const groups = groupSidebarPrompts([prompt], mode, catalog, '');
+		assert.deepEqual(groups.map(group => [group.kind, group.name, group.prompts]), [[kind, name, [prompt]]]);
+	}
 });
 
 test('Отдельный режим групп сохраняет раздел без группы и ключи сворачивания', () => {

@@ -12,6 +12,8 @@ import { formatPromptHeaderTitle, normalizeChatTitle, normalizePromptTaskNumber 
 export interface ChatMessageContext {
 	/** Короткое имя рабочей области из шапки редактора, независимо от выбранных проектов. */
 	workspaceName: string;
+	/** Одноразовая метка первого запроса отдельного расширения Codex. */
+	codexLaunchMarker?: string;
 	/** Абсолютный путь к папке промпта */
 	promptDirectory: string;
 	/** Абсолютный путь к файлу prompt.md */
@@ -54,6 +56,13 @@ export function buildChatMessage(
 	const chatTitle = formatPromptHeaderTitle(prompt, context.workspaceName, t('editor.newPrompt'));
 	const fence = chatTitle.startsWith('```') ? '~~~' : '```';
 	lines.push(`## ${t('chatMessage.chatTitle')}`, '', t('chatMessage.chatTitleInstruction'), '');
+	// У нативных интеграций собственное переименование. Служебные файлы чата не являются частью задачи.
+	if (prompt.chatTarget === 'claude' || prompt.chatTarget === 'codex') {
+		lines.push(t('chatMessage.nativeTitleNote'), '');
+		if (prompt.chatTarget === 'codex' && context.codexLaunchMarker) {
+			lines.push(context.codexLaunchMarker, '');
+		}
+	}
 	lines.push(fence, chatTitle, fence, '');
 
 	// --- Режим работы ---

@@ -1,5 +1,5 @@
 import { constants, watch as watchDirectory, type FSWatcher, type BigIntStats } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -22,6 +22,8 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_LIST_SESSIONS = 1_000;
 const SDK_TIMEOUT_MS = 15_000;
 const WATCH_DEBOUNCE_MS = 150;
+/** Запись для ручной отправки действует полчаса. См. claudeChatTitleHook.test.ts. */
+const TITLE_LIFETIME_MS = 30 * 60_000;
 
 /** Фиксированный worker разрешает только файловые SDK-операции; пользовательский код не исполняется. */
 const SDK_WORKER = `
@@ -83,6 +85,36 @@ export class ClaudeChatSessionService {
 			throw new ClaudeChatSessionError('invalid-state', 'Некорректное имя каталога проекта Claude.');
 		}
 		this.config = { ...config, configDir: path.resolve(config.configDir) };
+	}
+
+	/**
+	 * Готовит имя для установленного UserPromptSubmit до открытия чата. Запись не содержит текст задания.
+	 * Если обработчик не подключён, сохраняется переименование через SDK. См. claudeChatTitleHook.test.ts.
+	 */
+	async prepareTitle(pending: ClaudeChatPendingLaunch, title: string): Promise<void> {
+		this.assertActive();
+		if (!isClaudeChatLaunchMarker(pending.marker) || !title.trim()) return;
+		const root = await this.configRoot();
+		if (!root) return;
+		const directory = path.join(root, 'prompt-manager-chat-title');
+		try {
+			if (!(await lstat(directory)).isDirectory() || await realpath(directory) !== directory
+				|| !(await lstat(path.join(directory, 'hook.cjs'))).isFile()) return;
+
+			// Неотправленные черновики не оставляют имена навсегда. Удаляем только собственные просроченные записи.
+			for (const name of await readdir(directory)) {
+				if (!name.endsWith('.json') || !isClaudeChatSessionId(name.slice(0, -5))) continue;
+				const file = path.join(directory, name);
+				const stat = await lstat(file).catch(() => null);
+				if (stat?.isFile() && stat.mtimeMs < Date.now() - TITLE_LIFETIME_MS) await unlink(file).catch(() => {});
+			}
+			const id = pending.marker.slice('[[prompt-manager-claude:'.length, -2);
+			const data = JSON.stringify({ title, roots: pending.projectPaths, expiresAt: pending.startedAt + TITLE_LIFETIME_MS });
+			if (Buffer.byteLength(data) > 1024 * 1024) return;
+			await writeFile(path.join(directory, id + '.json'), data, { mode: 0o600, flag: 'wx' });
+		} catch (error) {
+			if (!isMissing(error)) throw safeError(error);
+		}
 	}
 
 	/** Связывает только новый корневой transcript с единственным полным маркером; см. service tests. */

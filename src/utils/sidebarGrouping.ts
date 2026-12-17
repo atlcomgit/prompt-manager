@@ -13,7 +13,7 @@ export interface SidebarPromptGroup {
 	prompts: PromptConfig[];
 }
 
-/** Группируем уже отфильтрованные и отсортированные промпты; порядок строк в каждом разделе сохраняется. */
+/** Сохраняет порядок отфильтрованных промптов внутри разделов. Проверки в tests/sidebarGrouping.test.ts. */
 export function groupSidebarPrompts(
 	prompts: PromptConfig[],
 	groupBy: GroupBy,
@@ -33,7 +33,11 @@ export function groupSidebarPrompts(
 		for (const prompt of prompts) {
 			let names: string[];
 			switch (kind) {
-				case 'status': names = [prompt.status]; break;
+				case 'status':
+					// В «Статусы+Группы» промпт с группами попадёт в каждую из них при обработке custom.
+					if (groupBy === 'statusAndGroups' && prompt.customGroupIds?.length) { continue; }
+					names = [prompt.status];
+					break;
 				case 'project': names = prompt.projects.length ? prompt.projects : [noGroupLabel]; break;
 				case 'language': names = prompt.languages.length ? prompt.languages : [noGroupLabel]; break;
 				case 'framework': names = prompt.frameworks.length ? prompt.frameworks : [noGroupLabel]; break;

@@ -1,7 +1,6 @@
 import React, { useMemo } from 'react';
 import type { PromptConfig, PromptCustomGroup, PromptStatus, SidebarViewMode } from '../../../types/prompt';
 import { PROMPT_CUSTOM_GROUP_NONE_KEY } from '../../../types/prompt';
-import { resolveReadableTextColor } from '../../../utils/colorContrast.js';
 import { resolveSharedCompactTaskColumnTrack } from '../../../utils/sidebarCompactLayout.js';
 import { isSidebarPromptActivityActive } from '../../../utils/sidebarPromptActivity.js';
 import type { SidebarPromptGroup } from '../../../utils/sidebarGrouping.js';
@@ -27,6 +26,7 @@ interface Props {
   onUpdateStatus: (id: string, status: PromptStatus) => void;
 }
 
+/** Отображает разделы списка и их счётчики. Оформление заголовков проверяет tests/promptList.test.tsx. */
 export const PromptList: React.FC<Props> = ({
   groups,
   viewMode,
@@ -106,34 +106,21 @@ export const PromptList: React.FC<Props> = ({
       {groups.map(group => {
         if (group.kind === 'none') { return group.prompts.map(renderPrompt); }
         const collapsed = Boolean(collapsedGroups[group.collapseKey]);
-        const groupBackgroundColor = group.kind === 'custom' ? customGroupsById.get(group.name)?.color : undefined;
-        const groupTextColor = groupBackgroundColor ? resolveReadableTextColor(groupBackgroundColor) : undefined;
-        const groupHeaderStyle = {
-          ...styles.groupHeader,
-          ...(groupBackgroundColor ? { background: groupBackgroundColor } : {}),
-          ...(groupTextColor ? { color: groupTextColor } : {}),
-        };
-        const groupCountStyle = {
-          ...styles.groupCount,
-          ...(groupTextColor ? {
-            background: 'color-mix(in srgb, rgba(255, 255, 255, 0.2) 55%, transparent)',
-            color: groupTextColor,
-            border: `1px solid ${groupTextColor === '#000000' ? 'rgba(0, 0, 0, 0.18)' : 'rgba(255, 255, 255, 0.22)'}`,
-          } : {}),
-        };
+        // Цвет группы относится только к названию. Фон, стрелку и счётчик оформляет тема VS Code.
+        const nameColor = group.kind === 'custom' ? customGroupsById.get(group.name)?.color : undefined;
 
         return (
           <div key={group.collapseKey}>
             <button
-              style={groupHeaderStyle}
+              style={styles.groupHeader}
               aria-expanded={!collapsed}
               onClick={() => onToggleGroup(group.collapseKey)}
             >
               <span>{collapsed ? '▸' : '▾'}</span>
-              <span style={styles.groupName}>
+              <span style={nameColor ? { ...styles.groupName, color: nameColor } : styles.groupName}>
                 {getGroupDisplayName(group)}
               </span>
-              <span style={groupCountStyle}>{group.prompts.length}</span>
+              <span style={styles.groupCount}>{group.prompts.length}</span>
             </button>
             {!collapsed && group.prompts.map(renderPrompt)}
           </div>

@@ -1,4 +1,4 @@
-# General Instruction (v.181)
+# General Instruction (v.182)
 
 ## 1. Purpose and order of application
 
@@ -591,17 +591,18 @@ Use only the separate Chrome profile "Chrome MCP": `~/.config/google-chrome-mcp`
 
 Do not connect to the user's ordinary Chrome, do not use `--autoConnect` and port `9222`. Do not change the connection in `mcp.json` without consent.
 
-If the browser is unavailable, check `http://127.0.0.1:9333/json/version` and launch `~/.local/bin/chrome-mcp`. If this did not help, report the limitation; do not switch to another browser or profile on your own.
+Start each browser session with `list_pages`. If the native `chrome-devtools` tools are missing, check `http://127.0.0.1:9333/json/version` and the existing MCP registrations. A working browser can be available to another client even if this session reports `unknown MCP server`. Keep the running browser open. If startup is allowed and Chrome MCP is absent, use only `~/.local/bin/chrome-mcp` without arguments.
+
+For an authorized DevTools check, use the ready-made `mcpc` client over stdio with a trusted existing registration for the same server, such as `~/.claude.json:chrome-devtools`, if the native tools remain unavailable. Follow the `devtools` skill and its `references/mcpc.md` procedure when available. Outside VS Code, `${env:PATH}` in a VS Code configuration can remain unexpanded. Check PATH inheritance before reporting missing utilities. Reuse the same client session. Do not change MCP settings without permission, implement a custom client, restart the editor, or substitute direct CDP or browser automation tools.
 
 ### Tabs and shared resources
 
-- Create one own tab via `new_page` and work only in it. Do not create several tabs for one check without a separate necessity and permission.
-- Record its identifier if it is available. After `list_pages`, take into account the URL and title; do not rely on the positional number, which may change. With matching URLs, check ownership rather than select someone else's tab.
-- Before each action depending on the selected page, check that your own tab is selected (`[selected]` in `list_pages`). Do not switch to other people's tabs and do not close them.
-- If several executors use a shared selected page, agree on the sequential execution of such actions. A check before an action does not permit ignoring a possible switch by another executor. If ownership or a safe sequence is not confirmed, do not perform a risky action.
-- When finished, close only your own tab via `close_page`.
+- Call `list_pages` first on each return to browser work, including through stdio and test scripts. Match your existing tab by its `window.name` marker. Use the `pageId` from this connection. Recheck the marker after a domain change. A URL, title or selected status alone cannot establish ownership.
+- If there is no suitable tab, follow the `devtools` skill's ownership rules. Mark a new tab immediately with a browser-generated `mcp-<8 random characters>@<Date.now()>` value. Preserve the label across checks and refresh the timestamp. Never take over an unmarked user tab.
+- Use `navigate_page` in the same tab for locales, desktop and mobile viewports, and repeated tests. Use the current `pageId` on page tools when supported. If selection is required, use `bringToFront: false`. Do not open another browser or an `isolatedContext` for these checks.
+- Restore any changed emulation settings and leave the tab and Chrome open. Close only your own temporary MCP client session. Do not call `close_page` without an explicit request.
 
-Cookies and sessions are shared. Do not log out of the account and do not log in as another user without consent. For another role or user, agree on a separate Chrome instance with a different port and `--user-data-dir` or the supported MCP mode `--isolated`. Do not change the shared session on your own.
+Cookies and sessions are shared. Do not sign out or switch accounts without consent.
 
 Dialogs, confirmations and downloads may also be shared. Immediately handle your own dialogs via `handle_dialog`; do not leave them blocking the work. Do not confirm someone else's or an unknown dialog just to remove the blocking; establish ownership and agree on the action.
 

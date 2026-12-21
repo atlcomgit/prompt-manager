@@ -1143,6 +1143,7 @@ const en: Record<string, string> = {
 	// --- Chat message builder ---
 	'chatMessage.task': 'Task',
 	'chatMessage.chatTitle': 'Chat title',
+	'chatMessage.codexTitleHint': 'The first line is the exact title for the Codex sidebar. Use it verbatim, including all separators.',
 	'chatMessage.nativeTitleNote': 'Use only a built-in chat naming tool if available. Prompt Manager also handles naming. Do not run shell commands, edit conversation files or change settings to rename the chat. Continue with the task.',
 	'chatMessage.chatTitleInstruction': 'At the start of the task, set the title of this chat to the exact text below. Preserve the wording, capitalization, spaces and separators. Do not shorten or rephrase it.',
 	'chatMessage.workMode': 'Work mode',
@@ -2304,6 +2305,7 @@ const ru: Record<string, string> = {
 	// --- Chat message builder ---
 	'chatMessage.task': 'Задача',
 	'chatMessage.chatTitle': 'Название чата',
+	'chatMessage.codexTitleHint': 'В первой строке указано точное название для списка чатов Codex. Используй его дословно, сохрани все разделители.',
 	'chatMessage.nativeTitleNote': 'Используй только встроенный инструмент именования чата, если он доступен. Prompt Manager также задаёт название. Не запускай команды, не редактируй историю чатов и не меняй настройки ради переименования. Продолжай работу над задачей.',
 	'chatMessage.chatTitleInstruction': 'При запуске задачи обязательно задай этому чату название, указанное ниже. Сохрани регистр, пробелы и разделители. Не сокращай и не перефразируй название.',
 	'chatMessage.workMode': 'Режим работы',

@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import MarkdownIt from 'markdown-it';
 import { buildChatMessage } from '../src/utils/chatMessageBuilder.js';
+import { buildCodexRequestFileContent } from '../src/utils/codexRequestFile.js';
 import type { ChatMessageContext } from '../src/utils/chatMessageBuilder.js';
 import type { Prompt } from '../src/types/prompt.js';
 import { createDefaultPrompt } from '../src/types/prompt.js';
@@ -136,10 +137,46 @@ test('buildChatMessage задаёт точное название чата дл�
 		for (const chatMode of ['agent', 'plan'] as const) {
 			const prompt = makePrompt({ title, taskNumber: 'tRe-007', chatMode, chatTarget });
 			const message = buildChatMessage(prompt, ctx, 'ru');
+			// Только отдельный Codex использует первую строку запроса для подписи в списке чатов.
+			const firstLine = chatTarget === 'codex' ? `MY.APP | tRe-007 | ${title}` : '# Задача № tRe-007';
+			assert.equal(message.split('\n')[0], firstLine);
 			assert.equal(message.split('## Название чата\n').length, 2);
 			assert.match(message, /обязательно задай этому чату название/);
 			assert.ok(message.includes(`\n\n\`\`\`\nMY.APP | tRe-007 | ${title}\n\`\`\`\n\n## Режим работы`));
 			assert.ok(message.includes(`- **Prompt title**: ${title}\n`));
+		}
+	}
+});
+
+/** Первая строка совпадает в поле Codex и файле Web независимо от доступности локального App Server. */
+test('buildChatMessage puts the exact Codex sidebar title before the task and service marker', () => {
+	const markdown = new MarkdownIt();
+	const marker = 'PMCODEX' + 'a'.repeat(32);
+	for (const [workspaceName, taskNumber, title, expected] of [
+		['ext', '001', 'Сохранить  API 🧪', 'EXT | 001 | Сохранить  API 🧪'],
+		[' My.App ', '', 'Задача | API', 'MY.APP | Задача | API'],
+		['', 'tRe-4', 'Название', 'tRe-4 | Название'],
+		['', '', '~~~ts', '~~~ts'],
+		['', '', '```', '```'],
+		['', '', 'Первая\r\nвторая', 'Первая вторая'],
+		['ext', '', '', 'EXT | test-prompt'],
+	]) {
+		for (const locale of ['ru', 'en']) {
+			const prompt = makePrompt({ chatTarget: 'codex', title, taskNumber });
+			const ctx = makeContext({ workspaceName, codexLaunchMarker: locale === 'ru' ? marker : undefined });
+			const query = buildChatMessage(prompt, ctx, locale);
+			const file = buildCodexRequestFileContent(query, locale);
+			for (const text of [query, file]) {
+				assert.equal(text.split('\n')[0], expected);
+				assert.equal(text.split(marker).length - 1, ctx.codexLaunchMarker ? 1 : 0);
+				assert.ok(text.includes(prompt.content));
+				const tokens = markdown.parse(text, {});
+				const sections = tokens.filter((_, index) => tokens[index - 1]?.type === 'heading_open').map(t => t.content);
+				assert.ok(sections.includes(locale === 'ru' ? 'Название чата' : 'Chat title'));
+				assert.ok(sections.includes(locale === 'ru' ? 'Режим работы' : 'Work mode'));
+				assert.equal(sections.at(-1), locale === 'ru' ? 'Обязательное условие' : 'Mandatory condition');
+			}
+			assert.ok(file.includes(locale === 'ru' ? 'полный текст запроса пользователя' : 'full text of the user request'));
 		}
 	}
 });

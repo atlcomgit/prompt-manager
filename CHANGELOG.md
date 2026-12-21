@@ -6,6 +6,11 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-12-21
+
+#### Fixed
+- При запуске отдельного Codex полный заголовок промпта передаётся первой строкой запроса и файла `task.md`, чтобы боковая панель могла использовать его при формировании названия чата.
+
 ### 2026-12-17
 
 #### Fixed

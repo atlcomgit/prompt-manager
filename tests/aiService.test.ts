@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
 
 type ModuleLoaderWithLoad = typeof import('node:module') & {
 	_load: (request: string, parent: unknown, isMain: boolean) => unknown;
@@ -756,20 +757,20 @@ test('AiService skips internal AI requests when Prompt Manager AI setting is dis
 	assert.equal(sendRequestCalls, 0);
 });
 
+/** Проверяет выбор профиля с настройками моделей даже при пустом системном каталоге временных файлов. */
 test('AiService picks the state database that actually holds the chat picker state', async () => {
 	const fs = require('node:fs') as typeof import('node:fs');
 	const path = require('node:path') as typeof import('node:path');
 
-	// An empty Extension Development Host database (no picker state) plus the real
-	// profile database that carries the user's hidden models.
-	// Это текстовые фикстуры: SQL-reader подменён, рабочие БД не открываются.
-	const directory = fs.mkdtempSync('/tmp/opencode/commit-models-172-');
-	const emptyDb = path.join(directory, 'testing-empty.vscdb');
-	const activeDb = path.join(directory, 'testing-active.vscdb');
-	fs.writeFileSync(emptyDb, 'empty');
-	fs.writeFileSync(activeDb, 'active');
-
+	// mkdtemp создаёт только последний компонент пути. Каждый запуск получает свою папку в tmpdir().
+	const directory = fs.mkdtempSync(path.join(tmpdir(), 'testing-ai-picker-'));
 	try {
+		// Текстовые файлы имитируют пустой профиль и профиль со скрытыми моделями. Чтение SQL подменено.
+		const emptyDb = path.join(directory, 'testing-empty.vscdb');
+		const activeDb = path.join(directory, 'testing-active.vscdb');
+		fs.writeFileSync(emptyDb, 'empty');
+		fs.writeFileSync(activeDb, 'active');
+
 		const service = new AiService();
 		(service as any).getStateDbCandidates = () => [emptyDb, activeDb];
 		(service as any).readStateItemValue = async (dbPath: string, key: string) => {

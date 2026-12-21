@@ -9583,6 +9583,9 @@ test('startChat dispatches Codex direct bridge with selected chat mode', async (
 	assert.match(launches[0].marker, /^PMCODEX[0-9a-f]{32}$/);
 	assert.ok(bridgePayload.text.includes('\n' + launches[0].marker + '\n'));
 	assert.equal(launches[0].title, 'WORKSPACE | Prompt title');
+	assert.equal(bridgePayload.text.split('\n')[0], launches[0].title);
+	assert.equal(bridgePayload.query, bridgePayload.text);
+	assert.equal(bridgePayload.title, launches[0].title);
 	assert.deepEqual(launches[0].roots, ['/tmp/workspace']);
 	assert.match(bridgePayload.text, /\nWORKSPACE \| Prompt title\n/);
 	assert.match(bridgePayload.text, /## Work mode/);
@@ -9689,6 +9692,7 @@ test('startChat prepares Codex composer without auto-submit when implementTodo i
 		assert.equal(getStoredPrompt()?.status, 'in-progress');
 		assert.equal(clearedPlanCount, 0);
 		assert.match(vscodeClipboardText, /Implement Codex routing/);
+		assert.equal(vscodeClipboardText.split('\n')[0], 'WORKSPACE | Prompt title');
 		assert.match(vscodeClipboardText, /## Work mode/);
 		assert.ok(postedMessages.some(message => message?.type === 'chatOpened'));
 		assert.ok(postedMessages.some(message => message?.type === 'info' && /вставлен в поле сообщения/.test(message.message)));
@@ -10611,6 +10615,49 @@ test('dispatchCodexChatTarget keeps browser fallback text without reporting a su
 		assert.deepEqual(vscodeCommandCalls.map(call => call.id), ['chatgpt.openSidebar', 'chatgpt.newChat']);
 		assert.deepEqual(childProcessSpawnCalls, []);
 	} finally {
+		resetVsCodeCommandMock();
+	}
+});
+
+/** Сверяет шапку редактора с файлом, буфером обмена и именем для API при старте из Web. */
+test('startChat uses the full Codex title in task.md and the clipboard in a Tunnel workspace', async () => {
+	resetVsCodeCommandMock();
+	vscodeUiKind = 2;
+	vscodeRemoteName = 'tunnel';
+	vscodeAvailableCommands = ['chatgpt.openSidebar', 'chatgpt.newChat', 'chatgpt.addFileToThread'];
+	editorWorkspace = { ...defaultEditorWorkspace, workspaceFile: { scheme: 'vscode-remote', path: '/work/ext.code-workspace' } };
+	const prompt = createPrompt({ taskNumber: '007', title: 'Тест  API', chatTarget: 'codex', content: 'Содержимое задачи' });
+	const { manager } = await createManager({ initialPrompt: prompt });
+	// Только транспорт и таймеры подменены. Формирование запроса и запись task.md проходят штатный путь.
+	const launches: Array<{ title: string; marker: string; requestFile: string }> = [];
+	const host = manager as unknown as {
+		codexChatTitles: { track(launch: typeof launches[number]): void; dispose(): void };
+		codexWebPanelLoadWindowMs: number;
+		syncTrackedPromptFilesForPanel(): Promise<void>;
+		handleMessage(...args: unknown[]): Promise<void>;
+	};
+	host.codexChatTitles = { track: launch => launches.push(launch), dispose() {} };
+	host.codexWebPanelLoadWindowMs = 0;
+	host.syncTrackedPromptFilesForPanel = async () => undefined;
+	try {
+		const panel = { visible: true, webview: { postMessage: async () => true } };
+		await withImmediateTimers(() => host.handleMessage(
+			{ type: 'startChat', id: prompt.id }, panel, prompt, '__prompt_editor_singleton__', () => false, () => undefined,
+		));
+		assert.equal(launches.length, 1);
+		const [launch] = launches;
+		assert.equal(launch.title, 'EXT | 007 | Тест  API');
+		assert.match(launch.requestFile, /\/task\.md$/);
+		const file = vscodeWorkspaceFiles.get(launch.requestFile);
+		assert.ok(file);
+		for (const text of [file, vscodeClipboardText]) {
+			assert.equal(text.split('\n')[0], launch.title);
+			assert.ok(text.includes('\n' + launch.marker + '\n'));
+			assert.ok(text.includes(prompt.content));
+		}
+	} finally {
+		manager.disposeAll();
+		editorWorkspace = defaultEditorWorkspace;
 		resetVsCodeCommandMock();
 	}
 });

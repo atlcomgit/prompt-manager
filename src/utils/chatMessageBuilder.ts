@@ -7,6 +7,7 @@ import { translate } from '../i18n/translations';
 import type { Prompt } from '../types/prompt';
 import { isKeepCurrentChatModel } from '../constants/ai';
 import { formatPromptHeaderTitle, normalizeChatTitle, normalizePromptTaskNumber } from './promptTitle.js';
+import { buildCodexTitlePrefix } from './codexRequestFile.js';
 
 /** Метаданные контекста для формирования сообщения чата */
 export interface ChatMessageContext {
@@ -47,13 +48,14 @@ export function buildChatMessage(
 	const excludedProjectNames = normalizeChatMessageProjectNames(context.excludedProjectNames || []);
 
 	const lines: string[] = [];
+	const chatTitle = formatPromptHeaderTitle(prompt, context.workspaceName, t('editor.newPrompt'));
 
-	// --- Главный заголовок ---
+	// Отдельный Codex формирует предварительное название боковой панели из начала запроса.
+	const prefix = prompt.chatTarget === 'codex' ? buildCodexTitlePrefix(chatTitle, locale) : '';
 	lines.push(buildTitle(prompt, t));
 	lines.push('');
 
 	// Отдельная строка кода сохраняет разделители и пробелы, даже если название содержит разметку.
-	const chatTitle = formatPromptHeaderTitle(prompt, context.workspaceName, t('editor.newPrompt'));
 	const fence = chatTitle.startsWith('```') ? '~~~' : '```';
 	lines.push(`## ${t('chatMessage.chatTitle')}`, '', t('chatMessage.chatTitleInstruction'), '');
 	// У нативных интеграций собственное переименование. Служебные файлы чата не являются частью задачи.
@@ -129,7 +131,7 @@ export function buildChatMessage(
 	lines.push(t('chatMessage.mandatoryInstructionsCondition'));
 	lines.push('');
 
-	return lines.join('\n').trimEnd();
+	return prefix + lines.join('\n').trimEnd();
 }
 
 /** Deduplicates project names while keeping the original order in chat sections. */

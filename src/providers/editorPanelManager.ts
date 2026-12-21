@@ -2912,10 +2912,12 @@ export class EditorPanelManager {
 		postMessage({ type: 'chatOpened', promptId: latest.id });
 	}
 
+	/** Команда Codex получает заголовок боковой панели, Kilo сохраняет имя промпта. См. editorPanelManager.test.ts. */
 	private buildExternalChatPayload(
 		prompt: Prompt,
 		query: string,
 		fileUris: vscode.Uri[],
+		title = prompt.title,
 	): Record<string, unknown> {
 		return {
 			text: query,
@@ -2927,7 +2929,7 @@ export class EditorPanelManager {
 			source: 'prompt-manager',
 			promptId: prompt.id,
 			promptUuid: prompt.promptUuid,
-			title: prompt.title,
+			title,
 			taskNumber: prompt.taskNumber,
 		};
 	}
@@ -3898,12 +3900,13 @@ export class EditorPanelManager {
 			message => this.hooksOutput.appendLine(`[codex-title] ${message}`));
 	}
 
-	/** Передает запрос в Codex через публичный bridge либо подготавливает composer для отправки. */
+	/** Передаёт в Codex текст и заголовок из одного снимка запуска. См. editorPanelManager.test.ts. */
 	private async dispatchCodexChatTarget(
 		prompt: Prompt,
 		query: string,
 		fileUris: vscode.Uri[],
 		commands: string[],
+		workspaceName: string,
 	): Promise<ExternalChatDispatchResult> {
 		if (!this.isExtensionAvailable('openai.chatgpt')) {
 			throw new Error('OpenAI Codex extension не установлен или недоступен в текущем окне VS Code.');
@@ -4016,7 +4019,7 @@ export class EditorPanelManager {
 
 		await vscode.commands.executeCommand(
 			bridgeCommand,
-			this.buildExternalChatPayload(prompt, query, fileUris),
+			this.buildExternalChatPayload(prompt, query, fileUris, formatPromptHeaderTitle(prompt, workspaceName)),
 		);
 		return { dispatched: true };
 	}
@@ -4038,7 +4041,7 @@ export class EditorPanelManager {
 		}
 
 		if (chatTarget === 'codex') {
-			return this.dispatchCodexChatTarget(prompt, query, fileUris, commands);
+			return this.dispatchCodexChatTarget(prompt, query, fileUris, commands, workspaceName);
 		}
 		if (chatTarget === 'claude') {
 			return this.dispatchClaudeChatTarget(prompt, query, fileUris, workspaceName);

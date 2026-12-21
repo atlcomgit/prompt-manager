@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeChatSessionService, ClaudeChatSessionError } from '../src/services/claudeChatSessionService.js';
 import type { ClaudeChatSdkAdapter, ClaudeChatSessionBinding, ClaudeChatSessionInfo } from '../src/types/claudeChat.js';
@@ -16,7 +17,7 @@ const MARKER = createClaudeChatLaunchMarker(SESSION);
 
 /** Ресурсы одной проверки не разделяются с другими тестами и реальной установкой Claude. */
 interface Fixture {
-	/** Все пути находятся в собственной подпапке /tmp/kilo. */
+	/** Все пути находятся в отдельной временной папке текущей проверки. */
 	root: string;
 	configDir: string;
 	project: string;
@@ -26,9 +27,10 @@ interface Fixture {
 	binding: ClaudeChatSessionBinding;
 }
 
-/** Создаёт только изолированные файловые данные и удаляет именно возвращённый mkdtemp каталог. */
+/** Создаёт изолированные данные без предварительной подготовки каталогов и удаляет только свою папку. */
 async function withFixture(action: (fixture: Fixture) => Promise<void>, projectDirName?: string): Promise<void> {
-	const root = await mkdtemp('/tmp/kilo/claude-chat-testing-');
+	const prefix = join(tmpdir(), 'testing-claude-chat-');
+	const root = await mkdtemp(prefix);
 	try {
 		const configDir = join(root, 'config');
 		const project = join(root, 'project');
@@ -38,7 +40,7 @@ async function withFixture(action: (fixture: Fixture) => Promise<void>, projectD
 		await action({ root, configDir, project, directory, file: join(directory, `${SESSION}.jsonl`),
 			binding: { sessionId: SESSION, projectPath: project, accountedMs: 0 } });
 	} finally {
-		assert.ok(root.startsWith('/tmp/kilo/claude-chat-testing-'));
+		assert.ok(root.startsWith(prefix));
 		await rm(root, { recursive: true, force: true });
 	}
 }

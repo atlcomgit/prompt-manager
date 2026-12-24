@@ -279,6 +279,10 @@ test('Bash widget addresses actions by scope + id, protects a file draft and res
 		assert.ok(view.dom.querySelector('.cm-lineNumbers'));
 		assert.ok(view.dom.querySelector('.cm-activeLine'));
 		assert.ok(view.contentDOM.querySelector('.pm-bs-code-command'), 'команды Bash получают подсветку');
+		// CodeMirror закрепляет position: relative, поэтому без явной высоты длинный файл обрезается без прокрутки.
+		const editorStyle = getComputedStyle(view.dom);
+		assert.deepEqual([editorStyle.position, editorStyle.height], ['relative', '100%']);
+		assert.equal(getComputedStyle(view.scrollDOM).overflow, 'auto', 'длинный файл прокручивается внутри поля кода');
 		assert.match(document.querySelector('.pm-bs-code-status')!.textContent!, /UTF-8 BOM.*Смешанные/);
 		const key = (target: HTMLElement, key: string, code: string, ctrlKey = false) => act(async () => {
 			target.dispatchEvent(new KeyboardEvent('keydown', { key, code, ctrlKey, bubbles: true, cancelable: true }));

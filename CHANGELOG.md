@@ -6,6 +6,11 @@ Unreleased changes are grouped by the date they landed. Tagged releases remain g
 
 ## [Unreleased]
 
+### 2026-12-24
+
+#### Fixed
+- В окне «Редактировать Bash скрипт» длинный файл прокручивается внутри поля кода. Раньше текст ниже видимой области обрезался, полосы прокрутки не было.
+
 ### 2026-12-21
 
 #### Fixed

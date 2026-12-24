@@ -40,9 +40,10 @@ export const BASH_SCRIPT_EDITOR_CSS = `
 .pm-bs-code-status button { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .pm-bs-code-message { padding: 12px; color: var(--vscode-descriptionForeground); font-size: 12px; }
 .pm-bs-code-surface { position: relative; flex: 1; min-height: 0; }
-.pm-bs-code .cm-editor { position: absolute; inset: 0; color: var(--vscode-input-foreground); background: var(--vscode-input-background); }
+/* CodeMirror задаёт position: relative !important. Прокрутка .cm-scroller работает только при явной высоте. */
+.pm-bs-code .cm-editor { height: 100%; color: var(--vscode-input-foreground); background: var(--vscode-input-background); }
 .pm-bs-code .cm-editor.cm-focused, .pm-bs-code .cm-content:focus { outline: none; }
-.pm-bs-code .cm-scroller { overflow: auto; font: var(--vscode-editor-font-size, 13px)/1.55 var(--vscode-editor-font-family, monospace); }
+.pm-bs-code .cm-scroller { overflow: auto; scrollbar-gutter: stable; font: var(--vscode-editor-font-size, 13px)/1.55 var(--vscode-editor-font-family, monospace); }
 .pm-bs-code .cm-content { padding: 6px 0; caret-color: var(--vscode-editorCursor-foreground); }
 .pm-bs-code .cm-line { padding-inline: 8px; }
 .pm-bs-code .cm-gutters { background: var(--vscode-input-background); color: var(--vscode-editorLineNumber-foreground); border-right: 1px solid var(--vscode-panel-border); }

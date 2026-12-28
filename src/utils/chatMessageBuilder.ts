@@ -51,7 +51,13 @@ export function buildChatMessage(
 	const chatTitle = formatPromptHeaderTitle(prompt, context.workspaceName, t('editor.newPrompt'));
 
 	// Отдельный Codex формирует предварительное название боковой панели из начала запроса.
-	const prefix = prompt.chatTarget === 'codex' ? buildCodexTitlePrefix(chatTitle, locale) : '';
+	const prefix = prompt.chatTarget === 'codex'
+		? buildCodexTitlePrefix(chatTitle, locale, { workspaceName: context.workspaceName, taskNumber: prompt.taskNumber })
+		: '';
+	// В Web проверяются первые 64 КиБ task.md. Метка должна идти до повтора длинного названия задачи.
+	if (prompt.chatTarget === 'codex' && context.codexLaunchMarker) {
+		lines.push(context.codexLaunchMarker, '');
+	}
 	lines.push(buildTitle(prompt, t));
 	lines.push('');
 
@@ -61,9 +67,6 @@ export function buildChatMessage(
 	// У нативных интеграций собственное переименование. Служебные файлы чата не являются частью задачи.
 	if (prompt.chatTarget === 'claude' || prompt.chatTarget === 'codex') {
 		lines.push(t('chatMessage.nativeTitleNote'), '');
-		if (prompt.chatTarget === 'codex' && context.codexLaunchMarker) {
-			lines.push(context.codexLaunchMarker, '');
-		}
 	}
 	lines.push(fence, chatTitle, fence, '');
 

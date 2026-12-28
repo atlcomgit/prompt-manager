@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, watchFile, unwatchFile, type Stats } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { codexSidebarTitles, type CodexTitleParts } from '../utils/codexRequestFile.js';
 import { withCodexAppServer, type CodexRequest } from './codexAppServer.js';
 
 /** Одноразовая метка остаётся целой после экранирования Markdown в редакторе Codex. */
@@ -15,6 +16,8 @@ export interface CodexChatLaunch {
 	marker: string;
 	/** Подпись из шапки на момент запуска. */
 	title: string;
+	/** Поля для той же короткой подписи, которая предложена в стартовом запросе. */
+	titleParts?: CodexTitleParts;
 	/** Папки окна VS Code, в котором начата задача. */
 	roots: string[];
 	/** Время до передачи текста в расширение, в миллисекундах Unix. */
@@ -23,12 +26,21 @@ export interface CodexChatLaunch {
 	requestFile?: string;
 }
 
+/** Два источника сокращений, у каждого своя однократная коррекция. */
+type TitleCorrection = 'hint' | 'clipped';
+
 /** Ожидание ручной отправки ограничено, после подтверждения проверяется только известное сокращение имени. */
 interface PendingTitle extends CodexChatLaunch {
 	/** После привязки повторное использование метки в другом чате не меняет цель. */
 	threadId?: string;
 	/** Успешное чтение полного названия из Codex. */
 	confirmed?: boolean;
+	/** Какое из двух точных сокращений уже исправлялось после первого подтверждения. */
+	restored?: TitleCorrection;
+	/** При потере ответа следующая сверка продолжает подтверждение той же коррекции. */
+	pendingCorrection?: { kind: TitleCorrection; accepted: boolean };
+	/** Подписи вычисляются один раз из снимка запуска, до первого события индекса. */
+	variants?: ReturnType<typeof codexSidebarTitles>;
 	/** Позволяет дождаться первой автоматической подписи клиента без постоянного опроса. */
 	awaitingName?: boolean;
 	/** Ошибки RPC не должны вызывать бесконечные повторы. */
@@ -80,12 +92,6 @@ async function verifyRequestFile(launch: CodexChatLaunch): Promise<boolean> {
 	} finally { await handle.close(); }
 }
 
-/** Формат автосокращения в openai.chatgpt. Любое другое изменённое имя оставляем пользователю. */
-function clippedTitle(title: string): string | undefined {
-	const text = title.replace(/\s+/g, ' ');
-	return text.length > 60 ? text.slice(0, 59).replace(/[\ud800-\udbff]$/, '').trimEnd() + '…' : undefined;
-}
-
 /** Получает свежую карточку без загрузки переписки или возобновления потока. */
 async function readThread(request: CodexRequest, threadId: string): Promise<CodexThread> {
 	const result = await request('thread/read', { threadId, includeTurns: false }) as { thread?: CodexThread };
@@ -114,17 +120,36 @@ async function reconcileTitle(
 	// Если задать имя раньше автоматического заголовка, клиент может сразу же затереть его.
 	launch.awaitingName = !current.name && Date.now() < current.createdAt * 1000 + 45_000;
 	if (launch.awaitingName) return false;
-	const clipped = clippedTitle(launch.title);
+	const variants = launch.variants;
 	if (current.name !== launch.title) {
-		// После успешной записи повтор разрешён один раз и только при точном сокращении самим клиентом.
-		if (launch.confirmed && (!clipped || current.name !== clipped)) return true;
+		// Генератор и клиент могут независимо вернуть короткую подпись. Любая другая правка завершает наблюдение.
+		if (launch.confirmed) {
+			if (!variants) return true;
+			let correction: TitleCorrection;
+			if (current.name === variants.clipped) correction = 'clipped';
+			else if (variants.hint && current.name === variants.hint) correction = 'hint';
+			else return true;
+			if (correction === launch.restored) return false;
+			// Смена подписи после отказа не доказывает запись. Учитываем только принятый запрос.
+			const previous = launch.pendingCorrection;
+			if (previous?.accepted && previous.kind !== correction) {
+				launch.restored = previous.kind;
+			}
+			launch.pendingCorrection = { kind: correction, accepted: false };
+		}
 		await request('thread/name/set', { threadId: id, name: launch.title });
+		if (launch.pendingCorrection) launch.pendingCorrection.accepted = true;
 		const saved = await readThread(request, id);
 		if (saved.name !== launch.title) throw new Error('Codex не подтвердил сохранение названия.');
-		if (launch.confirmed) return true;
 	}
+	// И немедленное чтение, и успешная сверка после сбоя подтверждают одну и ту же запись.
 	launch.confirmed = true;
-	return !clipped;
+	if (launch.pendingCorrection) {
+		if (launch.restored || !variants?.hint) return true;
+		launch.restored = launch.pendingCorrection.kind;
+		launch.pendingCorrection = undefined;
+	}
+	return !variants;
 }
 
 /** Запуск CLI подменяется в тестах. Расширение не пишет в индекс, историю и SQLite Codex напрямую. */
@@ -192,7 +217,8 @@ export class CodexChatTitleService {
 			try { watchFile(this.index, { persistent: false, interval: 2000 }, this.onIndex); }
 			catch { this.warn('Codex не разрешил наблюдение за именами чатов.'); }
 		}
-		this.pending.set(launch.marker, { ...launch, errors: 0 });
+		const variants = codexSidebarTitles(launch.title, launch.titleParts);
+		this.pending.set(launch.marker, { ...launch, variants, errors: 0 });
 		this.schedule(3000);
 	}
 

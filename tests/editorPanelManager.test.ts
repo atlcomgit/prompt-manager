@@ -10621,15 +10621,24 @@ test('dispatchCodexChatTarget keeps browser fallback text without reporting a su
 
 /** Сверяет шапку редактора с файлом, буфером обмена и именем для API при старте из Web. */
 test('startChat uses the full Codex title in task.md and the clipboard in a Tunnel workspace', async () => {
+	await checkCodexWebTitle('ext', '007', 'Тест  API');
+	await checkCodexWebTitle('demo-subscriptions-service', 'DEM-857', 'Тест  API | ' + 'я'.repeat(50),
+		'DEMO-SUBSCRIPTIONS-SERVICE | DEM-857');
+});
+
+/** Одна и та же область и номер должны попасть в подсказку обоих запросов и в наблюдение за именем. */
+async function checkCodexWebTitle(workspaceName: string, taskNumber: string, title: string, hint?: string): Promise<void> {
 	resetVsCodeCommandMock();
 	vscodeUiKind = 2;
 	vscodeRemoteName = 'tunnel';
 	vscodeAvailableCommands = ['chatgpt.openSidebar', 'chatgpt.newChat', 'chatgpt.addFileToThread'];
-	editorWorkspace = { ...defaultEditorWorkspace, workspaceFile: { scheme: 'vscode-remote', path: '/work/ext.code-workspace' } };
-	const prompt = createPrompt({ taskNumber: '007', title: 'Тест  API', chatTarget: 'codex', content: 'Содержимое задачи' });
+	editorWorkspace = {
+		...defaultEditorWorkspace, workspaceFile: { scheme: 'vscode-remote', path: '/work/' + workspaceName + '.code-workspace' },
+	};
+	const prompt = createPrompt({ taskNumber, title, chatTarget: 'codex', content: 'Содержимое задачи' });
 	const { manager } = await createManager({ initialPrompt: prompt });
 	// Только транспорт и таймеры подменены. Формирование запроса и запись task.md проходят штатный путь.
-	const launches: Array<{ title: string; marker: string; requestFile: string }> = [];
+	const launches: Array<{ title: string; marker: string; requestFile: string; titleParts: object }> = [];
 	const host = manager as unknown as {
 		codexChatTitles: { track(launch: typeof launches[number]): void; dispose(): void };
 		codexWebPanelLoadWindowMs: number;
@@ -10646,12 +10655,14 @@ test('startChat uses the full Codex title in task.md and the clipboard in a Tunn
 		));
 		assert.equal(launches.length, 1);
 		const [launch] = launches;
-		assert.equal(launch.title, 'EXT | 007 | Тест  API');
+		assert.equal(launch.title, [workspaceName.toUpperCase(), taskNumber, title].join(' | '));
+		assert.deepEqual(launch.titleParts, { workspaceName, taskNumber });
 		assert.match(launch.requestFile, /\/task\.md$/);
 		const file = vscodeWorkspaceFiles.get(launch.requestFile);
 		assert.ok(file);
 		for (const text of [file, vscodeClipboardText]) {
 			assert.equal(text.split('\n')[0], launch.title);
+			if (hint) assert.ok(text.includes('“' + hint + '”'));
 			assert.ok(text.includes('\n' + launch.marker + '\n'));
 			assert.ok(text.includes(prompt.content));
 		}
@@ -10660,7 +10671,7 @@ test('startChat uses the full Codex title in task.md and the clipboard in a Tunn
 		editorWorkspace = defaultEditorWorkspace;
 		resetVsCodeCommandMock();
 	}
-});
+}
 
 /** В браузере полный текст передаётся файлом запроса: он прикрепляется первым, сообщение не отправляется. */
 test('dispatchCodexChatTarget attaches the request file in the browser without pasting or sending', async () => {

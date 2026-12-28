@@ -158,6 +158,134 @@ test('Codex title repairs a late ellipsis once and preserves manual changes', as
 	}
 });
 
+/** Генератор и редактор Codex могут по очереди вернуть свои подписи. Повторы одинакового события не дублируют запись. */
+test('Codex title restores the full header once per distinct automatic label', async () => {
+	const full = 'DEMO-STORE | LAB-857 | Проверить отправку уведомлений для транзакций';
+	const short = 'DEMO-STORE | LAB-857 | Проверить…';
+	const clipped = full.slice(0, 59) + '…';
+	for (const [first, second] of [[short, clipped], [clipped, short]]) {
+		const { launch, thread } = fixture(full);
+		const writes: string[] = [];
+		await checkTitles(async (method, params) => {
+			if (method === 'thread/list') return { data: [thread] };
+			if (method === 'thread/read') return { thread };
+			assert.equal(method, 'thread/name/set');
+			assert.deepEqual(params, { threadId: thread.id, name: full });
+			thread.name = (params as { name: string }).name;
+			writes.push(thread.name);
+		}, async (service, warnings) => {
+			service.track(launch);
+			await service.refresh();
+			for (const name of [first, first, second, second]) {
+				thread.name = name;
+				await service.refresh();
+			}
+			assert.deepEqual(writes, [full, full, full]);
+			assert.deepEqual(warnings, []);
+		});
+	}
+});
+
+/** После сбоя итоговое имя скрывает лишнюю запись, поэтому сверяем счётчик на каждом шаге. */
+test('Codex title учитывает позднее подтверждение и повторяет только неприменённую запись', async () => {
+	const titleParts = { workspaceName: 'demo-subscriptions-service', taskNumber: 'DEM-857' };
+	const hint = 'DEMO-SUBSCRIPTIONS-SERVICE | DEM-857';
+	const full = hint + ' | Проверить отправку уведомлений для транзакций';
+	const clipped = full.slice(0, 59).trimEnd() + '…';
+	for (const [first, second] of [[hint, clipped], [clipped, hint]]) {
+		for (const failure of ['before', 'before-switch', 'response', 'read', 'other-label']) {
+			const { launch, thread } = fixture(full);
+			thread.name = full;
+			let attempts = 0;
+			let writes = 0;
+			let failRead = false;
+			await checkTitles(async method => {
+				if (method === 'thread/list') return { data: [thread] };
+				if (method === 'thread/read') {
+					if (failRead) {
+						failRead = false;
+						throw new Error('Ошибка контрольного чтения');
+					}
+					return { thread };
+				}
+				assert.equal(method, 'thread/name/set');
+				attempts++;
+				if (attempts === 1 && failure.startsWith('before')) throw new Error('Отказ до записи');
+				thread.name = full;
+				writes++;
+				if (attempts === 1) {
+					if (failure === 'response') throw new Error('Ответ потерян');
+					if (failure === 'other-label') thread.name = second;
+					failRead = failure === 'read';
+				}
+			}, async (service, warnings) => {
+				service.track({ ...launch, titleParts });
+				await service.refresh();
+				assert.equal(attempts, 0);
+				thread.name = first;
+				await service.refresh();
+				assert.equal(writes, failure.startsWith('before') ? 0 : 1);
+				// После отказа вторая подпись может появиться раньше повторной попытки.
+				if (failure === 'before-switch') thread.name = second;
+				await service.refresh();
+				assert.equal(thread.name, full);
+				const expected = failure === 'other-label' ? 2 : 1;
+				assert.equal(writes, expected);
+				thread.name = first;
+				await service.refresh();
+				assert.equal(thread.name, failure === 'before-switch' ? full : first);
+				assert.equal(writes, failure === 'before-switch' ? 2 : expected);
+				thread.name = second;
+				await service.refresh();
+				assert.equal(writes, 2);
+				assert.equal(attempts, failure.startsWith('before') ? 3 : 2);
+				assert.deepEqual(warnings, []);
+			});
+		}
+	}
+});
+
+/** Произвольное изменение после первой коррекции запрещает даже восстановление второго варианта. */
+test('Codex title stops tracking a long title on a manual edit between corrections', async () => {
+	const { launch, thread } = fixture('DEMO-STORE | LAB-857 | Проверить отправку уведомлений для транзакций');
+	thread.name = launch.title;
+	const calls: string[] = [];
+	await checkTitles(async method => {
+		if (method === 'thread/list') return { data: [thread] };
+		if (method === 'thread/read') return { thread };
+		calls.push(method);
+		thread.name = launch.title;
+	}, async service => {
+		service.track(launch);
+		await service.refresh();
+		thread.name = launch.title.slice(0, 59) + '…';
+		await service.refresh();
+		thread.name = 'DEMO-STORE | LAB-857 | Другое имя';
+		await service.refresh();
+		assert.equal(thread.name, 'DEMO-STORE | LAB-857 | Другое имя');
+		thread.name = 'DEMO-STORE | LAB-857 | Проверить…';
+		await service.refresh();
+		assert.deepEqual(calls, ['thread/name/set']);
+	});
+});
+
+/** Уже верное короткое имя не требует записи или последующего наблюдения. */
+test('Codex title leaves the exact short title and subsequent user edits alone', async () => {
+	const { launch, thread } = fixture('BOX | QA-813 | Проверить бланк отчёта');
+	thread.name = launch.title;
+	const calls: string[] = [];
+	await checkTitles(async method => {
+		calls.push(method);
+		return method === 'thread/list' ? { data: [thread] } : { thread };
+	}, async service => {
+		service.track(launch);
+		await service.refresh();
+		thread.name = 'Мой чат';
+		await service.refresh();
+		assert.deepEqual(calls, ['thread/list', 'thread/read']);
+	});
+});
+
 /** Ответ о смене имени сам по себе не подтверждает запись. Выход из окна отменяет отложенную команду. */
 test('Codex title handles an unconfirmed write and a stale read without leaking the request', async () => {
 	for (const scenario of ['changed', 'refused', 'disposed']) {

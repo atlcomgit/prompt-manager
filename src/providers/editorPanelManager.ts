@@ -3437,9 +3437,10 @@ export class EditorPanelManager {
 	 * Возвращает undefined, когда прикрепить файл нельзя или запись не удалась. Тесты: editorPanelManager.test.ts.
 	 */
 	private async writeCodexRequestFile(
-		prompt: Pick<Prompt, 'id'>,
+		prompt: Pick<Prompt, 'id' | 'taskNumber'>,
 		text: string,
 		commands: string[],
+		workspaceName: string,
 	): Promise<vscode.Uri | undefined> {
 		const promptId = (prompt.id || '').trim();
 		// У несохранённого промпта нет собственной папки, а без команды Codex файл прикрепить нельзя.
@@ -3453,7 +3454,9 @@ export class EditorPanelManager {
 			);
 			await vscode.workspace.fs.writeFile(
 				fileUri,
-				Buffer.from(buildCodexRequestFileContent(text, vscode.env.language), 'utf8'),
+				Buffer.from(buildCodexRequestFileContent(text, vscode.env.language, {
+					workspaceName, taskNumber: prompt.taskNumber,
+				}), 'utf8'),
 			);
 			return fileUri;
 		} catch (error) {
@@ -3965,7 +3968,7 @@ export class EditorPanelManager {
 			// В браузерном клиенте вставка в поле Codex недоступна: полный текст передаётся файлом запроса.
 			// Файл запроса прикрепляется первым, чтобы стоять перед файлами контекста.
 			const requestFileUri = isWebClient
-				? await this.writeCodexRequestFile(prompt, fallbackText, commands)
+				? await this.writeCodexRequestFile(prompt, fallbackText, commands, workspaceName)
 				: undefined;
 			let requestFileAttached = false;
 			if (commands.includes('chatgpt.addFileToThread')) {
@@ -12269,6 +12272,7 @@ export class EditorPanelManager {
 					const codexLaunch = codexTitles ? {
 						marker: createCodexChatMarker(),
 						title: formatPromptHeaderTitle(prompt, messageContext.workspaceName),
+						titleParts: { workspaceName: messageContext.workspaceName, taskNumber: prompt.taskNumber },
 						roots: (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath),
 						startedAt: Date.now(),
 					} : undefined;

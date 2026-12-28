@@ -181,6 +181,45 @@ test('buildChatMessage puts the exact Codex sidebar title before the task and se
 	}
 });
 
+/** Подсказка для короткой подписи не заменяет первую строку, полное имя чата или метаданные задачи. */
+test('buildChatMessage сохраняет проект и номер в краткой подписи только для длинного имени Codex', () => {
+	const title = 'Проверить отправку уведомлений для транзакций';
+	const full = 'DEMO-STORE | LAB-857 | ' + title;
+	const short = 'DEMO-STORE | LAB-857 | Проверить…';
+	const marker = 'PMCODEX' + 'a'.repeat(32);
+	const ctx = makeContext({ workspaceName: 'Demo-Store', codexLaunchMarker: marker });
+	for (const locale of ['ru', 'en']) {
+		for (const chatMode of ['agent', 'plan'] as const) {
+			const prompt = makePrompt({ title, taskNumber: 'LAB-857', chatMode, chatTarget: 'codex' });
+			const query = buildChatMessage(prompt, ctx, locale);
+			for (const text of [query, buildCodexRequestFileContent(query, locale)]) {
+				assert.equal(text.split('\n')[0], full);
+				assert.ok(text.indexOf(marker) > 0);
+				assert.ok(text.slice(0, text.indexOf(marker)).includes(short));
+				assert.equal(text.split(short).length, 2);
+				assert.ok(text.includes('\n```\n' + full + '\n```\n'));
+				assert.ok(text.includes('- **Prompt title**: ' + title + '\n'));
+			}
+			for (const chatTarget of ['copilot', 'kilo', 'claude', 'opencode-cli'] as const) {
+				assert.ok(!buildChatMessage({ ...prompt, chatTarget }, ctx, locale).includes(short));
+			}
+		}
+	}
+});
+
+/** Метка должна целиком помещаться в окно проверки файла даже при длинной первой строке. */
+test('buildChatMessage помещает метку Codex перед повтором названия в Web', () => {
+	const marker = 'PMCODEX' + 'a'.repeat(32);
+	const ctx = makeContext({ workspaceName: 'demo-shop', codexLaunchMarker: marker });
+	const prompt = makePrompt({ title: 'я'.repeat(16060), taskNumber: 'DEM-857', chatTarget: 'codex' });
+	const query = buildChatMessage(prompt, ctx, 'ru');
+	const file = buildCodexRequestFileContent(query, 'ru');
+	assert.equal(file.split('\n')[0], 'DEMO-SHOP | DEM-857 | ' + prompt.title);
+	assert.equal(file.split(marker).length, 2);
+	assert.ok(Buffer.from(file).subarray(0, 64 * 1024).includes('\n' + marker + '\n'));
+	assert.ok(file.indexOf(marker) < file.indexOf('# Задача'));
+});
+
 /** Проверяет структуру разобранного сообщения, включая названия, похожие на начало блока кода. */
 test('buildChatMessage использует те же резервные подписи, что и шапка редактора', () => {
 	// Текст внутри незакрытого блока тоже проходит проверку по подстроке, но не создаёт заголовков.
